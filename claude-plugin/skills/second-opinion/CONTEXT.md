@@ -8,8 +8,16 @@ user never sees an unverified or unanswered claim.
 ### Roles
 
 **Reviewer**:
-The second-opinion model (Muse Code) that inspects a Review Target and never changes it.
+The second-opinion model that inspects a Review Target and never changes it: Muse Code (Meta) or Gemini through agy (Google), never a Claude model.
 _Avoid_: second model, checker, auditor
+
+**Pick**:
+The choice of Reviewer for one Review: a coin flip unless the user forces one. The Rebuttal always goes to the Reviewer that made the Review.
+_Avoid_: rotation, selection
+
+**Fallback**:
+Handing a randomly picked Review to the other Reviewer when the first is unavailable or runs out of its half of the budget. A forced Reviewer has no Fallback.
+_Avoid_: retry, failover
 
 **Author**:
 The Claude Code session whose work is under review and which reconciles every Finding.
@@ -88,6 +96,7 @@ _Avoid_: review guard, hook
 - A **Review** covers exactly one **Review Target** and produces zero or more **Findings**
 - Every **Finding** that is not a **Nit** ends as exactly one of **Confirmed**, **Disputed** or **Rejected**
 - A **Review** contains at most one **Rebuttal**, covering every Finding the **Author** rejected
+- A **Review** has exactly one **Reviewer**; a **Fallback** changes which one before any Finding exists, never after
 - A **Confirmed** `bug` or `risk` Finding on a **Diff** blocks the commit until it is fixed or given a **Waiver**; an **Advisory** or **Disputed** one never blocks
 
 ## Example dialogue
