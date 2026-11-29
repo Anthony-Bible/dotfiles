@@ -29,7 +29,8 @@ goes back to the Reviewer recorded in run.json (muse for runs from before agy ex
 
 Every command prints one JSON object on stdout. Exit status: 0 = done; 2 = bad arguments or Rebuttal file (fix
 and re-run); 3 = Reviewer unavailable (missing, not signed in, error, timeout or an internal error, for
-every Reviewer the Pick allows: the caller fails open); 4 = skipped (no changes, or below the --auto threshold).
+every Reviewer the Pick allows: the caller fails open). SIGTERM or SIGHUP ends a Review with exit 3 too, after killing the
+Reviewer and removing its worktree; 4 = skipped (no changes, or below the --auto threshold).
 
 Isolation: `--disable-write` does not stop shell writes, so the Reviewer never runs in the real checkout. The
 working tree (tracked changes and untracked, non-ignored files) is committed to a dangling snapshot through a
@@ -281,6 +282,20 @@ def remove_worktree(path):
     subprocess.run(["git", "worktree", "prune"], capture_output=True)
 
 
+class Stopped(BaseException):
+    """SIGTERM or SIGHUP arrived. A BaseException, so no `except Exception` turns it into a Fallback, while every
+    `finally` (the Reviewer's process group, the snapshot worktree) still runs on the way out."""
+
+
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
+
+
+def on_stop(signum, frame):
+    for sig in STOP_SIGNALS:  # a second signal must not cut the cleanup short
+        signal.signal(sig, signal.SIG_IGN)
+    raise Stopped(signal.Signals(signum).name)
+
+
 def run_process(cmd, cwd, log_path, err_path, deadline, login_marker=None):
     """Run one Reviewer turn to completion or the deadline. Returns (returncode, why it was cut short or None)."""
     with open(log_path, "w") as log, open(err_path, "w") as err:
@@ -290,23 +305,26 @@ def run_process(cmd, cwd, log_path, err_path, deadline, login_marker=None):
         except (OSError, ValueError) as e:  # E2BIG, a NUL byte in an argument, the binary gone since the PATH check
             return None, f"cannot start {cmd[0]}: {e}"
         cut = None
-        while True:
-            try:
-                proc.wait(timeout=min(1.0, max(0.0, deadline - time.time())))
-                break
-            except subprocess.TimeoutExpired:
-                pass
-            if time.time() >= deadline:
-                cut = "timeout"
-            elif login_marker and any(starts_with(p, login_marker) for p in (log_path, err_path)):
-                cut = "login"
-            if cut:
+        try:
+            while True:
+                try:
+                    proc.wait(timeout=min(1.0, max(0.0, deadline - time.time())))
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                if time.time() >= deadline:
+                    cut = "timeout"
+                elif login_marker and any(starts_with(p, login_marker) for p in (log_path, err_path)):
+                    cut = "login"
+                if cut:
+                    break
+        finally:  # cut short, or this script is being stopped: the Reviewer's own session dies with it
+            if proc.poll() is None:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
                 proc.wait()
-                break
     return proc.returncode, cut
 
 
@@ -908,8 +926,14 @@ def main():
     for path in ("plan", "run", "rebuttal"):
         if getattr(a, path, None):
             setattr(a, path, os.path.abspath(getattr(a, path)))
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, on_stop)
     try:
         a.fn(a)
+    except Stopped as e:  # the Reviewer and its worktree are already gone: the finally blocks saw to that
+        if a.fn is cmd_review:
+            log_attempt(a, "unavailable")
+        unavailable(f"stopped by {e}")
     except Exception as e:  # fail open: the caller always gets JSON and exit 3, never a traceback
         unavailable(f"internal error: {type(e).__name__}: {e}")
 

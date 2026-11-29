@@ -2,7 +2,7 @@
 
   python3 -m unittest discover -s claude-plugin/skills/second-opinion/scripts
 """
-import json, os, random, re, shutil, subprocess, sys, tempfile, unittest
+import json, os, random, re, shutil, signal, subprocess, sys, tempfile, time, unittest
 
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "second-opinion.py")
 
@@ -838,7 +838,7 @@ FAKE_AGY_PY = r"""#!/usr/bin/env python3
 import json, os, sys, time
 if os.environ.get("FAKE_AGY_LOG"):
     with open(os.environ["FAKE_AGY_LOG"], "a") as f:
-        f.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd()}) + "\n")
+        f.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "pid": os.getpid()}) + "\n")
 mode = os.environ.get("FAKE_AGY_MODE", "ok")
 if sys.argv[1:2] == ["--version"]:
     print("agy 0.0.0-fake"); sys.exit(1 if mode == "badversion" else 0)
@@ -1159,6 +1159,38 @@ class Pick(unittest.TestCase):
         result = self.until_broken_goes_first("agy", tries=12, args=("--timeout", "8"), FAKE_AGY_MODE="hang")
         self.assertIn("timeout after", result["fallback"][0]["error"])  # it ran, and was not skipped as spent
         self.assertEqual(len(self.calls("agy")), 1)
+
+    def test_a_stopped_review_leaves_no_worktree_or_reviewer_behind(self):
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with open(self.env["FAKE_AGY_LOG"], "w"):
+                pass
+            proc = subprocess.Popen([sys.executable, SCRIPT, "review", "diff", "--intent", "t", "--reviewer", "agy"],
+                                    cwd=self.repo, env=dict(self.env, FAKE_AGY_MODE="hang"),
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            give_up = time.time() + 20
+            while not self.calls("agy") and time.time() < give_up:
+                time.sleep(0.1)
+            [call] = self.calls("agy")  # agy is mid-turn in its worktree
+            proc.send_signal(sig)
+            stdout, _ = proc.communicate(timeout=20)
+            result = json.loads(stdout)
+            self.assertEqual((proc.returncode, result["status"]), (3, "unavailable"), result)
+            self.assertIn(f"stopped by {sig.name}", result["reason"])
+            self.assertFalse(os.path.exists(call["cwd"]))
+            listed = subprocess.run(["git", "worktree", "list"], cwd=self.repo, env=self.env, capture_output=True,
+                                    text=True, check=True).stdout
+            self.assertNotIn("second-opinion", listed)
+            give_up = time.time() + 5
+            while time.time() < give_up:
+                try:
+                    os.kill(call["pid"], 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.1)
+            else:
+                self.fail("the Reviewer outlived the stopped Review")
+        with open(os.path.join(self.repo, ".git", "second-opinion", "ledger.jsonl")) as f:
+            self.assertEqual([json.loads(line)["status"] for line in f], ["unavailable", "unavailable"])
 
     def test_both_down_is_unavailable_with_both_reasons(self):
         code, result = self.review(FAKE_AGY_MODE="fail", FAKE_MUSE_MODE="fail")
