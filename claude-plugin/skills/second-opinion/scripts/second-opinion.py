@@ -29,8 +29,8 @@ goes back to the Reviewer recorded in run.json (muse for runs from before agy ex
 
 Every command prints one JSON object on stdout. Exit status: 0 = done; 2 = bad arguments or Rebuttal file (fix
 and re-run); 3 = Reviewer unavailable (missing, not signed in, error, timeout or an internal error, for
-every Reviewer the Pick allows: the caller fails open). SIGTERM or SIGHUP ends a Review with exit 3 too, after killing the
-Reviewer and removing its worktree; 4 = skipped (no changes, or below the --auto threshold).
+every Reviewer the Pick allows: the caller fails open); 4 = skipped (no changes, or below the --auto threshold).
+SIGTERM or SIGHUP ends a Review with exit 3 too, after killing the Reviewer and removing its worktree.
 
 Isolation: `--disable-write` does not stop shell writes, so the Reviewer never runs in the real checkout. The
 working tree (tracked changes and untracked, non-ignored files) is committed to a dangling snapshot through a
