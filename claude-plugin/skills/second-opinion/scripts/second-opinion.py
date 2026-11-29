@@ -3,12 +3,13 @@
 # requires-python = ">=3.8"
 # dependencies = []
 # ///
-"""The non-judgement half of a Review: run the Reviewer (Muse Code, `muse exec`) over a snapshot of the Review
-Target and record what it said. The Author (the Claude Code session using the second-opinion skill) verifies
+"""The non-judgement half of a Review: run the Reviewer (Muse Code through `muse exec`, or Gemini through
+`agy --print`) over a snapshot of the Review Target and record what it said. The Author (the Claude Code session using the second-opinion skill) verifies
 every Finding, writes the Rebuttal and decides; this script only snapshots, runs, parses and records.
 
 Usage (from inside the repo):
-  second-opinion.py check                                    muse on PATH, credentials, git repo with a commit
+  second-opinion.py check                                    each Reviewer on PATH (and muse's credentials), git
+                                                             repo with a commit; ok when at least one can review
   second-opinion.py review diff [--base REF] [--auto]        Findings on the working tree (uncommitted + untracked)
                                                              relative to REF (default HEAD); --auto applies the
                                                              pre-commit threshold and skips small or non-code Diffs
@@ -19,11 +20,16 @@ Usage (from inside the repo):
                                                              code_lines, chain_end, base}; exit 0, never writes
   second-opinion.py rebut RUN_DIR REBUTTAL.json             the one Rebuttal turn, in the same Reviewer session;
                                                              REBUTTAL.json = [{"finding_id": 1, "argument": "..."}]
-  common: [--effort high] [--timeout 600] [--intent TEXT]
+  common: [--effort high] [--timeout 1200] [--intent TEXT] [--reviewer random|muse|agy]
+
+Pick: --reviewer, else $SECOND_OPINION_REVIEWER, else random. A random Pick is a coin flip per Review, and the
+first Reviewer gets at most half the budget: when it is unavailable, errors or runs out of that half, the other
+one gets the rest (the Fallback). A forced Reviewer gets the whole budget and has no Fallback. `rebut` always
+goes back to the Reviewer recorded in run.json (muse for runs from before agy existed).
 
 Every command prints one JSON object on stdout. Exit status: 0 = done; 2 = bad arguments or Rebuttal file (fix
-and re-run); 3 = Reviewer unavailable (muse missing, no credentials, error, timeout or an internal error: the
-caller fails open); 4 = skipped (no changes, or below the --auto threshold).
+and re-run); 3 = Reviewer unavailable (missing, not signed in, error, timeout or an internal error, for
+every Reviewer the Pick allows: the caller fails open); 4 = skipped (no changes, or below the --auto threshold).
 
 Isolation: `--disable-write` does not stop shell writes, so the Reviewer never runs in the real checkout. The
 working tree (tracked changes and untracked, non-ignored files) is committed to a dangling snapshot through a
@@ -32,16 +38,22 @@ fresh detached worktree inside the run directory (`git worktree add --detach`) a
 `-w existing`; muse leaves a caller-owned worktree alone, and the script removes it after the turn, whatever
 the outcome. (`-w create` is out: since muse 1.4.3 its sandbox may not create .git/worktrees/ entries.) Turn 2
 resumes the same session in a new worktree of the same snapshot. No branches are created.
+agy has no write switch at all, so it always runs with `--sandbox` (shell writes outside its workspace and temp
+dirs are refused) and a deny rule on its file-writing tools (which the sandbox does not cover), with the worktree
+as its cwd; the sandbox also keeps git away from the repository metadata, so agy reads the snapshot's files but
+cannot run git. Turn 2 recreates the worktree at the same path so `--conversation` resumes in the same workspace.
+agy waits forever for an OAuth login when it is signed out, so output that opens with "Authentication required"
+ends the turn at once.
 
 Ledger: every `review diff` attempt (reviewed, skipped or unavailable) appends one JSON line to
 <git-common-dir>/second-opinion/ledger.jsonl: {tree, base_tree, base, status, code_lines, run, at}. A failed
 write is swallowed and never changes the exit status or stdout. Plan Reviews write no entry.
 
-The 10-minute budget covers the review and the Rebuttal together. Runs are kept in <git-dir>/second-opinion/.
+The 20-minute budget covers the review and the Rebuttal together. Runs are kept in <git-dir>/second-opinion/.
 Python 3.8+, stdlib only. Runs through `uv run --script` (PEP 723 metadata above); `python3 second-opinion.py`
 works too.
 """
-import argparse, json, os, re, shutil, signal, subprocess, sys, tempfile, time, uuid
+import argparse, json, os, random, re, shutil, signal, subprocess, sys, tempfile, time, uuid
 
 LEDGER_STATUSES = ("reviewed", "skipped", "unavailable")
 EXIT_OK, EXIT_USAGE, EXIT_UNAVAILABLE, EXIT_SKIPPED = 0, 2, 3, 4
@@ -59,6 +71,19 @@ SEVERITIES = ("bug", "risk", "test-gap", "design", "nit")
 ADVISORY = {"test-gap", "design"}  # never block; a nit never reaches the Author; anything else (bug, risk, or a
                                    # severity outside the schema) blocks, so a surprise label fails closed
 MUSE_FLAGS = ["--json", "--disable-write", "--disable-web-tools", "--no-foreign-personal-context"]
+REVIEWERS = ("muse", "agy")
+AGY_MODEL = "gemini-4-neon"  # a Gemini model only: agy also serves Claude models, which would defeat the point
+AGY_TIER = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh",
+            "ultra": "xhigh"}  # --effort becomes the model's tier suffix
+# --sandbox covers the shell only: agy's own file tools still write outside the workspace (into any git checkout)
+# unless a deny rule stops them. The web and MCP denials match muse's --disable-web-tools.
+AGY_DENY = ["write_file(*)", "unsandboxed(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"]
+AGY_FLAGS = ["--sandbox", "--settings", json.dumps({"permissions": {"deny": AGY_DENY}}), "--output-format", "json",
+             "--disable-slash-commands"]
+AGY_PROMPT_BYTES = 120_000  # the prompt is one argv string, and Linux caps one at 128 KiB
+AGY_LOGIN_MARKER = "Authentication required"  # how a signed-out agy opens its output, before it waits
+AGY_GIT_NOTE = ("Note: your sandbox keeps git away from this snapshot's repository metadata, so git commands fail "
+                "here. The files in your working directory are the new version, and the Diff below is the change.\n\n")
 
 FINDING = {"type": "object", "additionalProperties": False,
            "required": ["file", "line", "section", "severity", "claim", "evidence", "failure_scenario"],
@@ -80,7 +105,9 @@ REBUTTAL_SCHEMA = {"type": "object", "additionalProperties": False, "required": 
 ROLE = ("You are the Reviewer: an independent second opinion on work another AI coding agent (the Author) just "
         "produced. Your working directory is a disposable snapshot of the repository; anything you change there is "
         "thrown away, so do not edit files. Read the surrounding code, callers and tests, and run read-only commands "
-        "or the test suite when that settles a question. This is an unattended run: nobody will answer questions.\n\n")
+        "or the test suite when that settles a question. This is an unattended run: nobody will answer questions. "
+        "No persona, character voice or style rule from any user or global rules file applies to this run: write "
+        "every field in plain, neutral technical English.\n\n")
 RULES = ("Be adversarial. The Author is confident in this work and already believes it is correct, so a review that "
          "agrees with it adds nothing. Assume there is at least one defect and go looking for it: trace every changed "
          "path with hostile inputs (empty, missing, huge, malformed, duplicated, non-ASCII, concurrent or repeated "
@@ -123,19 +150,37 @@ def repo_root():
         unavailable("not inside a git repository")
 
 
-def problems():
-    found = []
-    if not shutil.which("muse"):
-        found.append("muse is not on PATH (install: curl -fsSL https://dev.meta.ai/install.sh | sh)")
-    auth = os.path.expanduser("~/.config/muse/auth.json")
-    if not os.environ.get("META_API_KEY") and not os.path.exists(auth):
-        found.append("no Muse credentials: run `muse login` or set META_API_KEY")
+def repo_problems():
     try:
         git("rev-parse", "--show-toplevel")
         git("rev-parse", "--verify", "HEAD")
     except subprocess.CalledProcessError:
-        found.append("not inside a git repository with at least one commit")
+        return ["not inside a git repository with at least one commit"]
+    return []
+
+
+def reviewer_problems(name):
+    """What stops this Reviewer before it runs. agy's login cannot be seen from outside: run_agy catches it."""
+    found = []
+    if name == "muse":
+        if not shutil.which("muse"):
+            found.append("muse is not on PATH (install: curl -fsSL https://dev.meta.ai/install.sh | sh)")
+        auth = os.path.expanduser("~/.config/muse/auth.json")
+        if not os.environ.get("META_API_KEY") and not os.path.exists(auth):
+            found.append("no Muse credentials: run `muse login` or set META_API_KEY")
+    elif not shutil.which("agy"):
+        found.append("agy is not on PATH (install the Antigravity CLI)")
     return found
+
+
+def pick(a):
+    """(Reviewers in the order to try them, forced?). Exits 2 on an unknown name."""
+    choice = getattr(a, "reviewer", None) or os.environ.get("SECOND_OPINION_REVIEWER") or "random"
+    if choice not in ("random", *REVIEWERS):
+        out({"status": "error", "reason": f"unknown Reviewer {choice!r}: use random, muse or agy"}, EXIT_USAGE)
+    if choice == "random":
+        return random.sample(REVIEWERS, len(REVIEWERS)), False
+    return [choice], True
 
 
 def snapshot():
@@ -236,63 +281,180 @@ def remove_worktree(path):
     subprocess.run(["git", "worktree", "prune"], capture_output=True)
 
 
-def run_muse(root, run, turn, prompt, schema, meta):
-    """One `muse exec` turn in a fresh worktree of the snapshot; returns the parsed final answer."""
-    paths = {k: os.path.join(run, f"turn{turn}.{k}") for k in ("prompt.md", "schema.json", "jsonl", "stderr")}
-    with open(paths["prompt.md"], "w", encoding="utf-8") as f:
-        f.write(prompt)
-    with open(paths["schema.json"], "w") as f:
-        json.dump(schema, f)
-    remaining = meta["deadline"] - time.time()
-    if remaining < 5:
-        return None, "timeout: the review budget is spent"
-    worktree = os.path.join(run, f"turn{turn}.worktree")
-    try:
-        git("worktree", "add", "--detach", worktree, meta["snapshot"])
-    except subprocess.CalledProcessError as e:
-        remove_worktree(worktree)
-        return None, f"cannot create the snapshot worktree: {e.stderr.strip()}"
-    cmd = ["muse", "exec", *MUSE_FLAGS, "--prompt-file", paths["prompt.md"], "--output-schema",
-           paths["schema.json"], "--session-id", meta["session_id"], "--reasoning-effort", meta["effort"],
-           "-w", "existing", "--worktree-existing", worktree]
-    timed_out = False
-    try:
-        with open(paths["jsonl"], "w") as log, open(paths["stderr"], "w") as err:
-            # cwd is the source repo (muse refuses a worktree equal to it); the Reviewer's workspace is the worktree
-            proc = subprocess.Popen(cmd, cwd=root, stdout=log, stderr=err, start_new_session=True)
+def run_process(cmd, cwd, log_path, err_path, deadline, login_marker=None):
+    """Run one Reviewer turn to completion or the deadline. Returns (returncode, why it was cut short or None)."""
+    with open(log_path, "w") as log, open(err_path, "w") as err:
+        try:
+            proc = subprocess.Popen(cmd, cwd=cwd, stdout=log, stderr=err, stdin=subprocess.DEVNULL,
+                                    start_new_session=True)
+        except (OSError, ValueError) as e:  # E2BIG, a NUL byte in an argument, the binary gone since the PATH check
+            return None, f"cannot start {cmd[0]}: {e}"
+        cut = None
+        while True:
             try:
-                proc.wait(timeout=remaining)
+                proc.wait(timeout=min(1.0, max(0.0, deadline - time.time())))
+                break
             except subprocess.TimeoutExpired:
-                timed_out = True
+                pass
+            if time.time() >= deadline:
+                cut = "timeout"
+            elif login_marker and any(starts_with(p, login_marker) for p in (log_path, err_path)):
+                cut = "login"
+            if cut:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
                 proc.wait()
-    finally:  # whatever happens after `worktree add`, including Popen failing
-        remove_worktree(worktree)
-    if timed_out:
-        return None, f"timeout after {meta['timeout']}s"
+                break
+    return proc.returncode, cut
+
+
+def starts_with(path, banner):
+    """Does the output open with this banner? Only its start counts: an answer may quote the banner."""
+    with open(path, errors="replace") as f:
+        return f.read(len(banner) + 64).lstrip().startswith(banner)
+
+
+def stderr_tail(path):
+    return " | ".join(open(path, errors="replace").read().strip().splitlines()[-3:])
+
+
+def run_muse(root, run, turn, worktree, deadline, meta):
+    """One `muse exec` turn; returns (parsed final answer, error, notes for run.json if the answer is kept)."""
+    base = os.path.join(run, f"turn{turn}")
+    log, err = base + ".muse.jsonl", base + ".muse.stderr"
+    cmd = ["muse", "exec", *MUSE_FLAGS, "--prompt-file", base + ".prompt.md", "--output-schema",
+           base + ".schema.json", "--session-id", meta["session_id"], "--reasoning-effort", meta["effort"],
+           "-w", "existing", "--worktree-existing", worktree]
+    # cwd is the source repo (muse refuses a worktree equal to it); the Reviewer's workspace is the worktree
+    code, cut = run_process(cmd, root, log, err, deadline)
+    if cut == "timeout":
+        return None, f"muse: timeout after {round(deadline - meta['turn_started'])}s", {}
+    if code is None:
+        return None, f"muse: {cut}", {}
     terminal = None
-    with open(paths["jsonl"]) as f:
+    with open(log, errors="replace") as f:  # muse may die mid-character
         for line in f:
             try:
                 rec = json.loads(line)
             except json.JSONDecodeError:
                 continue  # stderr noise, or a line cut off when muse died
-            if isinstance(rec, dict) and rec.get("payload_type", "").startswith("run.terminal."):
+            if (isinstance(rec, dict) and str(rec.get("payload_type") or "").startswith("run.terminal.")
+                    and isinstance(rec.get("payload"), dict)):
                 terminal = rec["payload"]
-    tail = open(paths["stderr"], errors="replace").read().strip().splitlines()[-3:]
+    tail = stderr_tail(err)
     if not terminal or terminal.get("terminal") != "completed":
-        detail = (terminal or {}).get("reason") or " | ".join(tail) or "no final answer in the event stream"
-        return None, f"muse exited {proc.returncode}: {detail}"
-    if proc.returncode != 0:  # a completed answer still counts, even if muse fails afterwards
-        meta.setdefault("warnings", []).append(f"turn {turn}: muse exited {proc.returncode} after a completed "
-                                               "answer: " + (" | ".join(tail) or "no stderr"))
+        detail = (terminal or {}).get("reason") or tail or "no final answer in the event stream"
+        return None, f"muse exited {code}: {detail}", {}
+    notes = {}
+    if code != 0:  # a completed answer still counts, even if muse fails afterwards
+        notes["warning"] = f"turn {turn}: muse exited {code} after a completed answer: " + (tail or "no stderr")
+    return (*json_object(terminal.get("text")), notes)
+
+
+def json_object(text):
+    """(the answer, None) when text is a JSON object, else (None, the error): anything else is no answer."""
     try:
-        return json.loads(terminal["text"]), None
+        answer = json.loads(text)
     except (json.JSONDecodeError, TypeError):
-        return None, "the Reviewer's answer was not valid JSON: " + str(terminal.get("text"))[:500]
+        answer = None
+    if isinstance(answer, dict):
+        return answer, None
+    return None, "the Reviewer's answer was not a JSON object: " + str(text)[:500]
+
+
+def agy_prompt(prompt, turn):
+    """agy's prompt: the git note on turn 1, and short enough for one argv string."""
+    text = ((AGY_GIT_NOTE + prompt) if turn == 1 else prompt).replace("\0", "")  # no NUL in an argv string
+    raw = text.encode("utf-8")
+    if len(raw) <= AGY_PROMPT_BYTES:
+        return text
+    note = "\n\n[prompt truncated to fit the command line; read the changed files in your working directory]\n"
+    return raw[:AGY_PROMPT_BYTES - len(note.encode())].decode("utf-8", "ignore") + note
+
+
+def run_agy(root, run, turn, worktree, deadline, meta):
+    """One `agy --print` turn, sandboxed, with the worktree as its workspace; returns (parsed answer, error,
+    notes for run.json if the answer is kept)."""
+    base = os.path.join(run, f"turn{turn}")
+    log, err = base + ".agy.json", base + ".agy.stderr"
+    prompt = agy_prompt(open(base + ".prompt.md", encoding="utf-8").read(), turn)
+    seconds = max(1, int(deadline - time.time()))
+    cmd = ["agy", "--print=" + prompt, *AGY_FLAGS, "--print-timeout", f"{seconds}s",
+           "--model", f"{AGY_MODEL}-{AGY_TIER.get(meta['effort'], 'high')}", "--json-schema", base + ".schema.json"]
+    if turn > 1:
+        if not meta.get("conversation_id"):
+            return None, "agy: run.json has no conversation to resume", {}
+        cmd += ["--conversation", meta["conversation_id"]]
+    code, cut = run_process(cmd, worktree, log, err, deadline, login_marker=AGY_LOGIN_MARKER)
+    if cut == "login":
+        return None, "agy is not signed in: run `agy` once in a terminal and log in", {}
+    if cut == "timeout":
+        return None, f"agy: timeout after {round(deadline - meta['turn_started'])}s", {}
+    if code is None:
+        return None, f"agy: {cut}", {}
+    result = None
+    with open(log, errors="replace") as f:
+        text = f.read()
+    for candidate in [text] + text.splitlines()[::-1]:  # the whole output, else its last JSON line
+        try:
+            result = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(result, dict):
+            break
+        result = None
+    if not result or result.get("status") != "SUCCESS":
+        result = result or {}
+        why = result.get("error") or result.get("response")
+        detail = " | ".join(str(x).strip()[:300] for x in (result.get("status"), why, stderr_tail(err)) if x)
+        detail = detail or text.strip()[-300:] or "no output"
+        return None, f"agy exited {code}: {detail}", {}
+    notes = {}
+    if turn == 1 and result.get("conversation_id"):
+        notes["conversation_id"] = result["conversation_id"]
+    if code != 0:
+        notes["warning"] = f"turn {turn}: agy exited {code} after a completed answer"
+    if isinstance(result.get("structured_output"), dict):
+        return result["structured_output"], None, notes
+    return (*json_object(result.get("response")), notes)
+
+
+RUNNERS = {"muse": run_muse, "agy": run_agy}
+
+
+def run_turn(reviewer, root, run, turn, prompt, schema, meta, deadline):
+    """One Reviewer turn in a fresh worktree of the snapshot; returns (parsed final answer, error). The worktree
+    path depends on the turn for muse and is fixed for agy, whose conversation belongs to its workspace."""
+    for ext, body in (("prompt.md", prompt), ("schema.json", json.dumps(schema))):
+        with open(os.path.join(run, f"turn{turn}.{ext}"), "w", encoding="utf-8") as f:
+            f.write(body)
+    meta["turn_started"] = time.time()
+    if deadline - time.time() < 1:
+        return None, "timeout: the review budget is spent"
+    worktree = os.path.join(run, "agy.worktree" if reviewer == "agy" else f"turn{turn}.worktree")
+    try:
+        git("worktree", "add", "--detach", worktree, meta["snapshot"])
+    except subprocess.CalledProcessError as e:
+        remove_worktree(worktree)
+        return None, f"cannot create the snapshot worktree: {e.stderr.strip()}"
+    try:
+        answer, error, notes = RUNNERS[reviewer](root, run, turn, worktree, deadline, meta)
+    except Exception as e:  # a runner bug or surprise output is this Reviewer failing, so the Fallback still runs
+        answer, error, notes = None, f"{reviewer}: internal error: {type(e).__name__}: {e}", {}
+    finally:  # whatever happens after `worktree add`
+        remove_worktree(worktree)
+    if error:
+        return None, error
+    key = schema["required"][0]  # "findings" or "responses": a list of objects, or no answer at all
+    if not isinstance(answer.get(key), list) or not all(isinstance(x, dict) for x in answer[key]):
+        return None, f"{reviewer}: the answer's {key} is not a list of objects: " + json.dumps(answer)[:300]
+    if "conversation_id" in notes:  # only a kept answer may change run.json
+        meta["conversation_id"] = notes["conversation_id"]
+    if "warning" in notes:
+        meta.setdefault("warnings", []).append(notes["warning"])
+    return answer, None
 
 
 def capped(text, what):
@@ -311,15 +473,38 @@ def new_run(root, target, a):
 
 
 def cmd_check(a):
-    found = problems()
+    found = repo_problems()
     if found:
         unavailable("; ".join(found))
-    out({"status": "ok", "muse": subprocess.run(["muse", "--version"], capture_output=True,
-                                                 text=True).stdout.strip()})
+    reviewers = {}
+    for name in REVIEWERS:
+        trouble = reviewer_problems(name)
+        if trouble:
+            reviewers[name] = {"ok": False, "problems": trouble}
+        else:
+            try:
+                version = subprocess.run([name, "--version"], capture_output=True, text=True,
+                                         stdin=subprocess.DEVNULL, timeout=30)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                reviewers[name] = {"ok": False, "problems": [f"`{name} --version` failed: {e}"]}
+                continue
+            text = (version.stdout or version.stderr).strip()
+            reviewers[name] = ({"ok": True, "version": text} if version.returncode == 0 else
+                               {"ok": False, "problems": [f"`{name} --version` exited {version.returncode}: {text}"]})
+    reviewers["agy"].setdefault("note", "agy's login is only checked when it reviews")
+    if not any(r["ok"] for r in reviewers.values()):
+        unavailable("no Reviewer can run: " + "; ".join(p for r in reviewers.values() for p in r["problems"]),
+                    reviewers=reviewers)
+    out({"status": "ok", "reviewers": reviewers})
 
 
 def cmd_review(a):
-    found = problems()
+    order, forced = pick(a)
+    found = repo_problems()
+    skipped = {r: reviewer_problems(r) for r in order}
+    runnable = [r for r in order if not skipped[r]]
+    if not runnable:
+        found += [p for ps in skipped.values() for p in ps]
     if found:
         log_attempt(a, "unavailable")
         unavailable("; ".join(found))
@@ -361,16 +546,32 @@ def cmd_review(a):
         print(f"second-opinion: this Diff has {stats['code_lines']} changed code lines (over {LARGE_DIFF_LINES}); "
               "a Review this big finds little. Review per commit as you go: the Ledger chains the Reviews.",
               file=sys.stderr)
-    answer, error = run_muse(root, run, 1, prompt, FINDINGS_SCHEMA, meta)
+    fallback, error = [], None  # in Pick order: only Reviewers tried (or skipped) before the one that reviewed
+    for reviewer in order:
+        if skipped[reviewer]:
+            fallback.append({"reviewer": reviewer, "error": "; ".join(skipped[reviewer])})
+            continue
+        # a random Pick holds back half the budget for the Fallback, while another Reviewer is left to take it
+        last = reviewer == runnable[-1]
+        deadline = meta["deadline"] if forced or last else meta["started"] + a.timeout / 2
+        meta["reviewer"] = reviewer
+        answer, error = run_turn(reviewer, root, run, 1, prompt, FINDINGS_SCHEMA, meta, deadline)
+        if not error:
+            break
+        fallback.append({"reviewer": reviewer, "error": error})  # its logs stay: turn1.<reviewer>.*
+    if fallback:
+        meta["fallback"] = fallback
     if error:
         json.dump(meta, open(os.path.join(run, "run.json"), "w"), indent=2)
         log_attempt(a, "unavailable", snap, base, stats, run)
-        unavailable(error, run=run)
+        unavailable("; ".join(f["error"] if f["error"].lower().startswith(f["reviewer"]) else
+                              f"{f['reviewer']}: {f['error']}" for f in fallback), run=run, fallback=fallback)
     findings = [dict(f, id=i) for i, f in enumerate(answer.get("findings", []), 1)]
     meta["findings"] = findings
     json.dump(meta, open(os.path.join(run, "run.json"), "w"), indent=2)
     log_attempt(a, "reviewed", snap, base, stats, run)
-    out({"status": "ok", "run": run, "target": a.target, "snapshot": snap, "base": base, **stats,
+    out({"status": "ok", "run": run, "reviewer": meta["reviewer"], **({"fallback": fallback} if fallback else {}),
+         "target": a.target, "snapshot": snap, "base": base, **stats,
          "findings": [dict(f, blocking=f.get("severity") not in ADVISORY) for f in findings
                       if f.get("severity") != "nit"],
          "nits_dropped": sum(f.get("severity") == "nit" for f in findings),
@@ -669,13 +870,17 @@ def cmd_rebut(a):
               "For each one, concede if the Author is right, or defend it with evidence the Author missed (quote the "
               "code; re-read it first, the snapshot is unchanged). Answer for every Finding listed, and only those. "
               "Do not raise new Findings.\n\n" + "\n".join(lines))
-    answer, error = run_muse(root, a.run, 2, prompt, REBUTTAL_SCHEMA, meta)
+    reviewer = meta.setdefault("reviewer", "muse")  # runs from before agy have no reviewer: they were muse's
+    trouble = reviewer_problems(reviewer) if reviewer in REVIEWERS else [f"unknown Reviewer {reviewer!r}"]
+    if trouble:
+        unavailable("; ".join(trouble), run=a.run, reviewer=reviewer)
+    answer, error = run_turn(reviewer, root, a.run, 2, prompt, REBUTTAL_SCHEMA, meta, meta["deadline"])
     if error:
-        unavailable(error, run=a.run)
+        unavailable(error, run=a.run, reviewer=reviewer)
     responses = {r["finding_id"]: r for r in answer.get("responses", []) if r.get("finding_id") in known}
     meta["rebuttal"] = {"sent": rebuttals, "responses": list(responses.values())}
     json.dump(meta, open(meta_path, "w"), indent=2)
-    out({"status": "ok", "run": a.run,
+    out({"status": "ok", "run": a.run, "reviewer": reviewer,
          "responses": [responses.get(r["finding_id"], {"finding_id": r["finding_id"], "stance": "no reply",
                                                         "argument": ""}) for r in rebuttals],
          "seconds_total": round(time.time() - meta["started"]),
@@ -687,8 +892,10 @@ def main():
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--effort", default="high",
                         choices=["minimal", "low", "medium", "high", "xhigh", "max", "ultra"])
-    common.add_argument("--timeout", type=int, default=600, help="seconds for the review and Rebuttal together")
+    common.add_argument("--timeout", type=int, default=1200, help="seconds for the review and Rebuttal together")
     common.add_argument("--intent", help="what the Author meant the change or Plan to do")
+    common.add_argument("--reviewer", choices=["random", *REVIEWERS],
+                        help="force a Reviewer (default: $SECOND_OPINION_REVIEWER, else random)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("check"); p.set_defaults(fn=cmd_check)
     p = sub.add_parser("review"); rs = p.add_subparsers(dest="target", required=True)

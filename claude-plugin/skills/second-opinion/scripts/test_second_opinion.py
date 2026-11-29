@@ -2,7 +2,7 @@
 
   python3 -m unittest discover -s claude-plugin/skills/second-opinion/scripts
 """
-import json, os, random, subprocess, sys, tempfile, unittest
+import json, os, random, re, shutil, subprocess, sys, tempfile, unittest
 
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "second-opinion.py")
 
@@ -26,6 +26,7 @@ class ReviewDiff(unittest.TestCase):
             f.write(FAKE_MUSE)
         os.chmod(muse, 0o755)
         self.env = dict(os.environ, PATH=bin_dir + os.pathsep + os.environ["PATH"], META_API_KEY="fake",
+                        SECOND_OPINION_REVIEWER="muse",
                         GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
         os.makedirs(self.repo)
         self.git("init", "-q")
@@ -713,7 +714,8 @@ class Ledger(Repo):
         with open(muse, "w") as f:
             f.write(FAKE_MUSE)
         os.chmod(muse, 0o755)
-        self.env.update(PATH=bin_dir + os.pathsep + os.environ["PATH"], META_API_KEY="fake")
+        self.env.update(PATH=bin_dir + os.pathsep + os.environ["PATH"], META_API_KEY="fake",
+                        SECOND_OPINION_REVIEWER="muse")
 
     def entries(self):
         if not os.path.exists(self.ledger_file()):
@@ -827,6 +829,397 @@ class Ledger(Repo):
         os.makedirs(self.ledger_file())  # the ledger path is a directory: every append fails
         code, result = self.review("--auto")
         self.assertEqual((code, result["status"]), (4, "skipped"))
+
+
+
+# Fakes for the Pick tests. Each logs {argv, cwd} per call to $FAKE_<NAME>_LOG, and $FAKE_<NAME>_MODE makes it
+# fail ("fail"), hang ("hang") or, for agy, wait on a login the way a signed-out agy does ("login").
+FAKE_AGY_PY = r"""#!/usr/bin/env python3
+import json, os, sys, time
+if os.environ.get("FAKE_AGY_LOG"):
+    with open(os.environ["FAKE_AGY_LOG"], "a") as f:
+        f.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd()}) + "\n")
+mode = os.environ.get("FAKE_AGY_MODE", "ok")
+if sys.argv[1:2] == ["--version"]:
+    print("agy 0.0.0-fake"); sys.exit(1 if mode == "badversion" else 0)
+if os.environ.get("FAKE_AGY_RAW"):  # a whole result record, as is
+    print(open(os.environ["FAKE_AGY_RAW"]).read()); sys.exit(int(os.environ.get("FAKE_AGY_EXIT", "0")))
+if mode == "login":
+    print("Authentication required. Please visit the URL to log in:", flush=True); time.sleep(60)
+if mode == "hang":
+    time.sleep(60)
+if mode == "fail":
+    print(json.dumps({"status": "ERROR", "response": "boom"})); sys.exit(1)
+schema = json.load(open(sys.argv[sys.argv.index("--json-schema") + 1]))
+if "responses" in schema["properties"]:
+    answer = {"responses": [{"finding_id": 1, "stance": "defend", "argument": "agy defends"}]}
+else:
+    answer = json.load(open(os.environ["FAKE_ANSWER"])) if os.environ.get("FAKE_ANSWER") else {"findings": []}
+record = {"conversation_id": "conv-123", "status": "SUCCESS", "response": json.dumps(answer),
+          "structured_output": answer}
+if os.environ.get("FAKE_AGY_NO_STRUCTURED"):
+    del record["structured_output"]
+print(json.dumps(record), flush=True)
+time.sleep(float(os.environ.get("FAKE_AGY_DELAY", "0")))
+"""
+FAKE_MUSE_PY = r"""#!/usr/bin/env python3
+import json, os, sys, time
+if os.environ.get("FAKE_MUSE_LOG"):
+    with open(os.environ["FAKE_MUSE_LOG"], "a") as f:
+        f.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd()}) + "\n")
+if sys.argv[1:2] == ["--version"]:
+    print("muse 0.0.0-fake"); sys.exit(0)
+mode = os.environ.get("FAKE_MUSE_MODE", "ok")
+if mode == "hang":
+    time.sleep(60)
+if mode == "fail":
+    print(json.dumps({"payload_type": "run.terminal.failed", "payload": {"terminal": "failed", "reason": "boom"}}))
+    sys.exit(1)
+schema = json.load(open(sys.argv[sys.argv.index("--output-schema") + 1]))
+if "responses" in schema["properties"]:
+    answer = {"responses": [{"finding_id": 1, "stance": "concede", "argument": "muse concedes"}]}
+else:
+    answer = json.load(open(os.environ["FAKE_ANSWER"])) if os.environ.get("FAKE_ANSWER") else {"findings": []}
+print(json.dumps({"payload_type": "run.terminal.completed",
+                  "payload": {"terminal": "completed", "text": json.dumps(answer)}}))
+"""
+
+
+class Pick(unittest.TestCase):
+    """Which Reviewer reviews: a coin flip with a Fallback, or a forced one without."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = os.path.join(self.tmp.name, "repo")
+        self.bin = os.path.join(self.tmp.name, "bin")
+        os.makedirs(self.bin)
+        for name, body in (("agy", FAKE_AGY_PY), ("muse", FAKE_MUSE_PY)):
+            path = os.path.join(self.bin, name)
+            with open(path, "w") as f:
+                f.write(body)
+            os.chmod(path, 0o755)
+        # PATH holds only the fakes and the system tools: a real agy or muse is never reached
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("SECOND_OPINION_", "FAKE_"))}
+        self.env.update(PATH=os.pathsep.join([self.bin, os.path.dirname(sys.executable), "/usr/bin", "/bin"]),
+                        HOME=self.tmp.name, META_API_KEY="fake", GIT_CONFIG_GLOBAL=os.devnull,
+                        GIT_CONFIG_SYSTEM=os.devnull, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                        GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t",
+                        FAKE_AGY_LOG=os.path.join(self.tmp.name, "agy.log"),
+                        FAKE_MUSE_LOG=os.path.join(self.tmp.name, "muse.log"))
+        os.makedirs(self.repo)
+        subprocess.run(["git", "init", "-q"], cwd=self.repo, env=self.env, check=True)
+        subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "init"], cwd=self.repo, env=self.env, check=True)
+        with open(os.path.join(self.repo, "main.go"), "w") as f:
+            f.write("package main\n")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def calls(self, name):
+        path = self.env[f"FAKE_{name.upper()}_LOG"]
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            return [json.loads(line) for line in f]
+
+    def run_cmd(self, *args, **env):
+        return run_script(self.repo, dict(self.env, **env), *args)
+
+    def review(self, *args, **env):
+        return self.run_cmd("review", "diff", "--intent", "t", *args, **env)
+
+    def answer_with_one_bug(self):
+        path = os.path.join(self.tmp.name, "answer.json")
+        with open(path, "w") as f:
+            json.dump({"findings": [{"file": "main.go", "line": 1, "section": None, "severity": "bug",
+                                     "claim": "c", "evidence": "e", "failure_scenario": "f"}]}, f)
+        self.env["FAKE_ANSWER"] = path
+
+    def run_json(self, result):
+        with open(os.path.join(result["run"], "run.json")) as f:
+            return json.load(f)
+
+    def flag(self, argv, name):
+        return argv[argv.index(name) + 1]
+
+    def test_a_forced_agy_review_runs_sandboxed_on_gemini_in_the_snapshot(self):
+        self.answer_with_one_bug()
+        code, result = self.review("--reviewer", "agy")
+        self.assertEqual((code, result["status"], result["reviewer"]), (0, "ok", "agy"), result)
+        self.assertEqual([f["claim"] for f in result["findings"]], ["c"])
+        self.assertEqual(self.calls("muse"), [])
+        [call] = self.calls("agy")
+        self.assertIn("--sandbox", call["argv"])
+        model = self.flag(call["argv"], "--model")
+        self.assertTrue(model.startswith("gemini-"), model)
+        self.assertNotIn("claude", model)
+        self.assertNotEqual(os.path.realpath(call["cwd"]), os.path.realpath(self.repo))
+        self.assertTrue(os.path.realpath(call["cwd"]).startswith(os.path.realpath(result["run"])))
+        prompt = next(x for x in call["argv"] if x.startswith("--print="))
+        self.assertIn("git commands fail", prompt)
+        self.assertIn("plain, neutral technical English", prompt)
+        self.assertEqual(self.run_json(result)["conversation_id"], "conv-123")
+        self.assertFalse(os.path.exists(call["cwd"]), "the snapshot worktree is removed after the turn")
+
+    def test_the_env_var_forces_a_reviewer_and_the_flag_beats_it(self):
+        code, result = self.review(SECOND_OPINION_REVIEWER="agy")
+        self.assertEqual((code, result["reviewer"]), (0, "agy"), result)
+        code, result = self.review("--reviewer", "muse", SECOND_OPINION_REVIEWER="agy")
+        self.assertEqual((code, result["reviewer"]), (0, "muse"), result)
+        self.assertEqual(len(self.calls("agy")), 1)
+
+    def test_an_unknown_reviewer_name_is_a_usage_error(self):
+        code, result = self.review(SECOND_OPINION_REVIEWER="gpt")
+        self.assertEqual((code, result["status"]), (2, "error"), result)
+        self.assertEqual(self.calls("agy") + self.calls("muse"), [])
+
+    def test_a_forced_reviewer_that_is_down_has_no_fallback(self):
+        os.remove(os.path.join(self.bin, "agy"))
+        code, result = self.review("--reviewer", "agy")
+        self.assertEqual((code, result["status"]), (3, "unavailable"), result)
+        self.assertIn("agy", result["reason"])
+        code, result = self.review("--reviewer", "agy", FAKE_AGY_MODE="fail")  # binary gone either way
+        self.assertEqual(code, 3)
+        self.assertEqual(self.calls("muse"), [])
+
+    def test_a_forced_reviewer_that_fails_at_run_time_has_no_fallback(self):
+        code, result = self.review("--reviewer", "agy", FAKE_AGY_MODE="fail")
+        self.assertEqual((code, result["status"]), (3, "unavailable"), result)
+        self.assertEqual(self.calls("muse"), [])
+
+    def until_broken_goes_first(self, broken, tries=24, args=(), **env):
+        """Random Reviews until one tried the broken Reviewer first; every one must still succeed with the other."""
+        working = "muse" if broken == "agy" else "agy"
+        for _ in range(tries):  # the broken one never goes first in 24 flips: 1 in 16 million
+            code, result = self.review(*args, **env)
+            self.assertEqual((code, result["status"], result["reviewer"]), (0, "ok", working), (env, result))
+            if "fallback" in result:
+                self.assertEqual([f["reviewer"] for f in result["fallback"]], [broken])
+                return result
+        self.fail(f"{broken} never went first")
+
+    def test_property_a_random_pick_always_reaches_the_reviewer_that_works(self):
+        muse_only = os.path.join(self.tmp.name, "muse-only")
+        os.makedirs(muse_only)
+        shutil.copy(os.path.join(self.bin, "muse"), muse_only)
+        result = self.until_broken_goes_first("agy", PATH=self.env["PATH"].replace(self.bin, muse_only))
+        self.assertIn("not on PATH", result["fallback"][0]["error"])
+        self.until_broken_goes_first("agy", FAKE_AGY_MODE="fail")
+        result = self.until_broken_goes_first("agy", FAKE_AGY_MODE="login")
+        self.assertIn("not signed in", result["fallback"][0]["error"])
+        self.assertLess(result["seconds"], 30, "a login wait is cut short, not timed out")
+
+    def test_property_a_broken_muse_falls_back_to_agy(self):
+        self.until_broken_goes_first("muse", FAKE_MUSE_MODE="fail")
+        result = self.until_broken_goes_first("muse", META_API_KEY="")  # HOME is empty: no Muse credentials
+        self.assertIn("Muse credentials", result["fallback"][0]["error"])
+
+    def test_a_reviewer_skipped_after_the_one_that_reviewed_is_no_fallback(self):
+        muse_only = os.path.join(self.tmp.name, "muse-only")
+        os.makedirs(muse_only)
+        shutil.copy(os.path.join(self.bin, "muse"), muse_only)
+        for _ in range(24):
+            code, result = self.review(PATH=self.env["PATH"].replace(self.bin, muse_only))
+            self.assertEqual(code, 0, result)
+            if "fallback" not in result:
+                return  # muse went first and reviewed: agy being absent is nobody's Fallback
+        self.fail("muse never went first")
+
+    def test_an_answer_that_quotes_the_login_banner_is_still_an_answer(self):
+        path = os.path.join(self.tmp.name, "answer.json")
+        with open(path, "w") as f:
+            json.dump({"findings": [{"file": "main.go", "line": 1, "section": None, "severity": "bug",
+                                     "claim": "Authentication required. Please visit the URL to log in:",
+                                     "evidence": "e", "failure_scenario": "f"}]}, f)
+        # agy lingers after printing its answer, so the login watcher reads the whole answer while agy still runs
+        code, result = self.review("--reviewer", "agy", FAKE_ANSWER=path, FAKE_AGY_DELAY="2")
+        self.assertEqual((code, result["status"], result["reviewer"]), (0, "ok", "agy"), result)
+        self.assertEqual(len(result["findings"]), 1)
+
+    def test_random_picks_use_both_reviewers(self):
+        seen = {self.review()[1]["reviewer"] for _ in range(12)}  # all one Reviewer: 1 in 2048
+        self.assertEqual(seen, {"muse", "agy"})
+
+    def test_a_hung_first_pick_leaves_the_fallback_the_rest_of_the_budget(self):
+        result = self.until_broken_goes_first("agy", tries=12, args=("--timeout", "12"), FAKE_AGY_MODE="hang")
+        self.assertLessEqual(result["seconds"], 10)  # the hang got half of 12s, muse the rest
+        self.assertIn("timeout", result["fallback"][0]["error"])
+
+    def test_an_answer_that_is_not_a_json_object_is_no_answer(self):
+        path = os.path.join(self.tmp.name, "list.json")
+        with open(path, "w") as f:
+            json.dump([], f)
+        code, result = self.review("--reviewer", "agy", FAKE_ANSWER=path)
+        self.assertEqual((code, result["status"]), (3, "unavailable"), result)
+        self.assertIn("not a JSON object", result["reason"])
+        self.assertTrue(os.path.exists(os.path.join(result["run"], "run.json")))
+
+    def test_a_nul_byte_in_a_plan_reaches_agy_without_it(self):
+        with open(os.path.join(self.repo, "PLAN.md"), "w") as f:
+            f.write("# Plan\nstep one\0step two\n")
+        code, result = self.run_cmd("review", "plan", "PLAN.md", "--reviewer", "agy")
+        self.assertEqual((code, result["status"]), (0, "ok"), result)
+        [call] = self.calls("agy")
+        self.assertIn("step onestep two", next(x for x in call["argv"] if x.startswith("--print=")))
+
+    def test_agys_file_tools_are_denied_and_its_shell_sandboxed(self):
+        self.review("--reviewer", "agy")
+        [call] = self.calls("agy")
+        self.assertIn("--sandbox", call["argv"])
+        deny = json.loads(self.flag(call["argv"], "--settings"))["permissions"]["deny"]
+        for rule in ("write_file(*)", "unsandboxed(*)"):
+            self.assertIn(rule, deny)
+        self.assertNotIn("--dangerously-skip-permissions", call["argv"])
+
+    def test_an_answer_only_in_the_response_text_is_parsed(self):
+        self.answer_with_one_bug()
+        code, result = self.review("--reviewer", "agy", FAKE_AGY_NO_STRUCTURED="1")
+        self.assertEqual((code, result["status"]), (0, "ok"), result)
+        self.assertEqual([f["claim"] for f in result["findings"]], ["c"])
+
+    def test_a_malformed_answer_falls_back_and_leaves_no_trace_in_run_json(self):
+        raw = os.path.join(self.tmp.name, "raw.json")
+        with open(raw, "w") as f:
+            json.dump({"conversation_id": "conv-stale", "status": "SUCCESS", "response": "x",
+                       "structured_output": {"findings": None}}, f)
+        result = self.until_broken_goes_first("agy", FAKE_AGY_RAW=raw, FAKE_AGY_EXIT="1")
+        self.assertIn("not a list of objects", result["fallback"][0]["error"])
+        self.assertNotIn("warnings", result)
+        meta = self.run_json(result)
+        self.assertNotIn("conversation_id", meta)
+        self.assertNotIn("warnings", meta)
+
+    def test_a_lone_reviewer_gets_the_whole_budget(self):
+        os.remove(os.path.join(self.bin, "muse"))
+        code, result = self.review("--timeout", "12", FAKE_AGY_MODE="hang")
+        self.assertEqual((code, result["status"]), (3, "unavailable"), result)
+        seconds = int(re.search(r"timeout after (\d+)s", result["reason"]).group(1))
+        self.assertGreaterEqual(seconds, 10, result["reason"])  # not half of 12
+
+    def test_check_rejects_a_reviewer_whose_version_fails(self):
+        os.remove(os.path.join(self.bin, "muse"))
+        code, result = self.run_cmd("check", FAKE_AGY_MODE="badversion")
+        self.assertEqual((code, result["status"]), (3, "unavailable"), result)
+
+    def test_a_rebuttal_never_falls_back(self):
+        self.answer_with_one_bug()
+        _, result = self.review("--reviewer", "agy")
+        os.remove(os.path.join(self.bin, "agy"))
+        code, reply = self.run_cmd("rebut", result["run"], self.rebuttal_file())
+        self.assertEqual((code, reply["status"], reply["reviewer"]), (3, "unavailable", "agy"), reply)
+        self.assertEqual(self.calls("muse"), [])
+
+    def test_an_agy_run_without_a_conversation_cannot_be_rebutted(self):
+        self.answer_with_one_bug()
+        _, result = self.review("--reviewer", "agy")
+        meta = self.run_json(result)
+        del meta["conversation_id"]
+        with open(os.path.join(result["run"], "run.json"), "w") as f:
+            json.dump(meta, f)
+        code, reply = self.run_cmd("rebut", result["run"], self.rebuttal_file())
+        self.assertEqual((code, reply["status"]), (3, "unavailable"), reply)
+        self.assertIn("no conversation", reply["reason"])
+
+    def test_effort_picks_the_gemini_tier_and_the_default_budget_is_twenty_minutes(self):
+        tiers = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh",
+                 "max": "xhigh", "ultra": "xhigh"}
+        for effort, tier in tiers.items():
+            code, result = self.review("--reviewer", "agy", "--effort", effort)
+            self.assertEqual(code, 0, result)
+            self.assertEqual(self.flag(self.calls("agy")[-1]["argv"], "--model"), f"gemini-4-neon-{tier}")
+        self.assertEqual(self.run_json(result)["timeout"], 1200)
+
+    def test_agys_failure_text_reaches_the_reason(self):
+        code, result = self.review("--reviewer", "agy", FAKE_AGY_MODE="fail")
+        self.assertEqual(code, 3, result)
+        self.assertIn("ERROR", result["reason"])
+        self.assertIn("boom", result["reason"])
+
+    def test_an_answer_after_noise_and_a_nonzero_exit_counts_with_a_warning(self):
+        raw = os.path.join(self.tmp.name, "raw.txt")
+        with open(raw, "w") as f:
+            f.write("starting up...\n" + json.dumps({"conversation_id": "conv-9", "status": "SUCCESS",
+                                                     "structured_output": {"findings": []}}))
+        code, result = self.review("--reviewer", "agy", FAKE_AGY_RAW=raw, FAKE_AGY_EXIT="1")
+        self.assertEqual((code, result["status"]), (0, "ok"), result)
+        self.assertEqual(len(result["warnings"]), 1)
+        self.assertEqual(self.run_json(result)["conversation_id"], "conv-9")
+
+    def test_muse_output_that_is_not_utf8_falls_back(self):
+        fake = os.path.join(self.tmp.name, "bad-muse")
+        os.makedirs(fake)
+        with open(os.path.join(fake, "muse"), "w") as f:
+            f.write("#!/bin/sh\nprintf '\\377\\376 not utf-8\\n{\"payload_type\": null}\\n'\n")
+        os.chmod(os.path.join(fake, "muse"), 0o755)
+        shutil.copy(os.path.join(self.bin, "agy"), fake)
+        result = self.until_broken_goes_first("muse", PATH=self.env["PATH"].replace(self.bin, fake))
+        self.assertIn("no final answer", result["fallback"][0]["error"])
+
+    def test_a_small_budget_still_tries_the_first_pick(self):
+        result = self.until_broken_goes_first("agy", tries=12, args=("--timeout", "8"), FAKE_AGY_MODE="hang")
+        self.assertIn("timeout after", result["fallback"][0]["error"])  # it ran, and was not skipped as spent
+        self.assertEqual(len(self.calls("agy")), 1)
+
+    def test_both_down_is_unavailable_with_both_reasons(self):
+        code, result = self.review(FAKE_AGY_MODE="fail", FAKE_MUSE_MODE="fail")
+        self.assertEqual((code, result["status"]), (3, "unavailable"), result)
+        self.assertEqual(sorted(f["reviewer"] for f in result["fallback"]), ["agy", "muse"])
+        self.assertIn("agy", result["reason"])
+        self.assertIn("muse", result["reason"])
+
+    def rebuttal_file(self):
+        path = os.path.join(self.tmp.name, "rebuttal.json")
+        with open(path, "w") as f:
+            json.dump([{"finding_id": 1, "argument": "the guard is two lines up"}], f)
+        return path
+
+    def test_the_rebuttal_resumes_the_agy_conversation_in_the_same_workspace(self):
+        self.answer_with_one_bug()
+        _, result = self.review("--reviewer", "agy")
+        code, reply = self.run_cmd("rebut", result["run"], self.rebuttal_file(), SECOND_OPINION_REVIEWER="muse")
+        self.assertEqual((code, reply["reviewer"]), (0, "agy"), reply)
+        self.assertEqual(reply["responses"][0]["stance"], "defend")
+        first, second = self.calls("agy")
+        self.assertEqual(self.flag(second["argv"], "--conversation"), "conv-123")
+        self.assertEqual(first["cwd"], second["cwd"])
+        self.assertEqual(self.calls("muse"), [])
+
+    def test_a_run_from_before_agy_rebuts_with_muse(self):
+        self.answer_with_one_bug()
+        _, result = self.review("--reviewer", "muse")
+        meta = self.run_json(result)
+        del meta["reviewer"]
+        with open(os.path.join(result["run"], "run.json"), "w") as f:
+            json.dump(meta, f)
+        code, reply = self.run_cmd("rebut", result["run"], self.rebuttal_file(), SECOND_OPINION_REVIEWER="agy")
+        self.assertEqual((code, reply["reviewer"]), (0, "muse"), reply)
+        self.assertEqual(self.calls("agy"), [])
+        self.assertEqual(len(self.calls("muse")), 2)
+
+    def test_agys_prompt_fits_in_one_argument(self):
+        with open(os.path.join(self.repo, "big.go"), "w") as f:
+            f.write("".join(f"var v{n} = \"{'x' * 60}\"\n" for n in range(4000)))  # ~290k characters
+        code, result = self.review("--reviewer", "agy")
+        self.assertEqual(code, 0, result)
+        [call] = self.calls("agy")
+        prompt = next(x for x in call["argv"] if x.startswith("--print="))
+        self.assertLessEqual(len(prompt.encode()), 120_000 + len("--print="))
+        self.assertIn("truncated", prompt)
+
+    def test_check_is_ok_while_either_reviewer_can_run(self):
+        os.remove(os.path.join(self.bin, "agy"))
+        code, result = self.run_cmd("check")
+        self.assertEqual(code, 0, result)
+        self.assertEqual((result["reviewers"]["muse"]["ok"], result["reviewers"]["agy"]["ok"]), (True, False))
+        os.remove(os.path.join(self.bin, "muse"))
+        code, result = self.run_cmd("check")
+        self.assertEqual((code, result["status"]), (3, "unavailable"), result)
+
+    def test_check_is_ok_with_only_agy(self):
+        os.remove(os.path.join(self.bin, "muse"))
+        code, result = self.run_cmd("check")
+        self.assertEqual(code, 0, result)
+        self.assertEqual((result["reviewers"]["muse"]["ok"], result["reviewers"]["agy"]["ok"]), (False, True))
 
 
 if __name__ == "__main__":
