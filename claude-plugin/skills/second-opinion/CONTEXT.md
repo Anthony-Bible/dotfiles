@@ -8,15 +8,15 @@ user never sees an unverified or unanswered claim.
 ### Roles
 
 **Reviewer**:
-The second-opinion model that inspects a Review Target and never changes it: Muse Code (Meta) or Gemini through agy (Google), never a Claude model.
+The second-opinion model that inspects a Review Target and never changes it: Muse Code (Meta), Gemini through agy (Google) or GLM on Synthetic through octo (octofriend), never a Claude model.
 _Avoid_: second model, checker, auditor
 
 **Pick**:
-The choice of Reviewer for one Review: a coin flip unless the user forces one. The Rebuttal always goes to the Reviewer that made the Review.
+The choice of Reviewer for one Review: a random order of all three unless the user forces one. The Rebuttal always goes to the Reviewer that made the Review.
 _Avoid_: rotation, selection
 
 **Fallback**:
-Handing a randomly picked Review to the other Reviewer when the first is unavailable or runs out of its half of the budget. A forced Reviewer has no Fallback.
+Handing a randomly picked Review to the next Reviewer in the Pick's order when the current one is unavailable, errors or runs out of its half of the budget left. A forced Reviewer has no Fallback.
 _Avoid_: retry, failover
 
 **Author**:

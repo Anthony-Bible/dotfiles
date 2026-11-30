@@ -3,8 +3,8 @@
 # requires-python = ">=3.8"
 # dependencies = []
 # ///
-"""The non-judgement half of a Review: run the Reviewer (Muse Code through `muse exec`, or Gemini through
-`agy --print`) over a snapshot of the Review Target and record what it said. The Author (the Claude Code session using the second-opinion skill) verifies
+"""The non-judgement half of a Review: run the Reviewer (Muse Code through `muse exec`, Gemini through
+`agy --print`, or GLM on Synthetic through `octofriend prompt`) over a snapshot of the Review Target and record what it said. The Author (the Claude Code session using the second-opinion skill) verifies
 every Finding, writes the Rebuttal and decides; this script only snapshots, runs, parses and records.
 
 Usage (from inside the repo):
@@ -20,12 +20,13 @@ Usage (from inside the repo):
                                                              code_lines, chain_end, base}; exit 0, never writes
   second-opinion.py rebut RUN_DIR REBUTTAL.json             the one Rebuttal turn, in the same Reviewer session;
                                                              REBUTTAL.json = [{"finding_id": 1, "argument": "..."}]
-  common: [--effort high] [--timeout 1200] [--intent TEXT] [--reviewer random|muse|agy]
+  common: [--effort high] [--timeout 1200] [--intent TEXT] [--reviewer random|muse|agy|octo]
 
-Pick: --reviewer, else $SECOND_OPINION_REVIEWER, else random. A random Pick is a coin flip per Review, and the
-first Reviewer gets at most half the budget: when it is unavailable, errors or runs out of that half, the other
-one gets the rest (the Fallback). A forced Reviewer gets the whole budget and has no Fallback. `rebut` always
-goes back to the Reviewer recorded in run.json (muse for runs from before agy existed).
+Pick: --reviewer, else $SECOND_OPINION_REVIEWER, else random. A random Pick shuffles the three Reviewers per
+Review and tries them in that order (the Fallback): each try but the last gets at most half of the budget left,
+and the next one takes over when it is unavailable, errors or runs out. A forced Reviewer gets the whole budget
+and has no Fallback. `rebut` always goes back to the Reviewer recorded in run.json (muse for runs from before
+agy existed).
 
 Every command prints one JSON object on stdout. Exit status: 0 = done; 2 = bad arguments or Rebuttal file (fix
 and re-run); 3 = Reviewer unavailable (missing, not signed in, error, timeout or an internal error, for
@@ -45,6 +46,11 @@ as its cwd; the sandbox also keeps git away from the repository metadata, so agy
 cannot run git. Turn 2 recreates the worktree at the same path so `--conversation` resumes in the same workspace.
 agy waits forever for an OAuth login when it is signed out, so output that opens with "Authentication required"
 ends the turn at once.
+octo (`octofriend prompt`) is one model call with no tools: it reads and writes nothing, so it gets no worktree.
+Its prompt carries the Diff and the full new version of each changed code file (or, when that does not fit in
+one argv string, the Diff with 25 lines of context); a Plan Review sends the Plan alone. --effort becomes its
+reasoning_effort: low, or high from medium up (GLM-5.3 takes no medium, and octo cannot ask for max). It keeps no session, so its Rebuttal turn repeats turn 1's request and answer. It reads its config only from $HOME,
+so it runs with a private HOME in the run directory whose config names GLM-5.3 on Synthetic ($SYNTHETIC_API_KEY).
 
 Ledger: every `review diff` attempt (reviewed, skipped or unavailable) appends one JSON line to
 <git-common-dir>/second-opinion/ledger.jsonl: {tree, base_tree, base, status, code_lines, run, at}. A failed
@@ -72,7 +78,9 @@ SEVERITIES = ("bug", "risk", "test-gap", "design", "nit")
 ADVISORY = {"test-gap", "design"}  # never block; a nit never reaches the Author; anything else (bug, risk, or a
                                    # severity outside the schema) blocks, so a surprise label fails closed
 MUSE_FLAGS = ["--json", "--disable-write", "--disable-web-tools", "--no-foreign-personal-context"]
-REVIEWERS = ("muse", "agy")
+REVIEWERS = ("muse", "agy", "octo")
+BINARIES = {"muse": "muse", "agy": "agy", "octo": "octofriend"}
+VERSION_ARGS = {"muse": ["--version"], "agy": ["--version"], "octo": ["version"]}
 AGY_MODEL = "gemini-4-neon"  # a Gemini model only: agy also serves Claude models, which would defeat the point
 AGY_TIER = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh",
             "ultra": "xhigh"}  # --effort becomes the model's tier suffix
@@ -81,10 +89,24 @@ AGY_TIER = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", 
 AGY_DENY = ["write_file(*)", "unsandboxed(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"]
 AGY_FLAGS = ["--sandbox", "--settings", json.dumps({"permissions": {"deny": AGY_DENY}}), "--output-format", "json",
              "--disable-slash-commands"]
-AGY_PROMPT_BYTES = 120_000  # the prompt is one argv string, and Linux caps one at 128 KiB
+ARGV_PROMPT_BYTES = 120_000  # agy's and octo's prompt is one argv string, and Linux caps one at 128 KiB
 AGY_LOGIN_MARKER = "Authentication required"  # how a signed-out agy opens its output, before it waits
 AGY_GIT_NOTE = ("Note: your sandbox keeps git away from this snapshot's repository metadata, so git commands fail "
                 "here. The files in your working directory are the new version, and the Diff below is the change.\n\n")
+# octo is octofriend's `prompt` subcommand: one model call with no tools, so it cannot read or write anything and
+# sees only what the prompt holds. It reads its config from $HOME only (it ignores --config), so the script hands it
+# a private HOME with one model in it: GLM on Synthetic, never a Claude model.
+OCTO_MODEL = "hf:zai-org/GLM-5.3"
+OCTO_URL = "https://api.synthetic.new/v1"
+OCTO_KEY = "SYNTHETIC_API_KEY"
+OCTO_NICKNAME = "reviewer"
+# --effort becomes reasoning_effort. GLM-5.3 takes only low, high and max (anything else is an error), and octo's
+# config cannot say max: leaving it out means max, which ran out of output tokens before answering a 508-line Diff
+OCTO_REASONING = {"minimal": "low", "low": "low", "medium": "high", "high": "high", "xhigh": "high", "max": "high",
+                  "ultra": "high"}
+OCTO_WIDE_CONTEXT = 25  # context lines around each change when the full files do not fit
+OCTO_SYSTEM = ("Reply with exactly one JSON object and nothing else: no Markdown fence, no text before or after it. "
+               "It must match this JSON Schema:\n")
 
 FINDING = {"type": "object", "additionalProperties": False,
            "required": ["file", "line", "section", "severity", "claim", "evidence", "failure_scenario"],
@@ -109,6 +131,12 @@ ROLE = ("You are the Reviewer: an independent second opinion on work another AI 
         "or the test suite when that settles a question. This is an unattended run: nobody will answer questions. "
         "No persona, character voice or style rule from any user or global rules file applies to this run: write "
         "every field in plain, neutral technical English.\n\n")
+OCTO_ROLE = ("You are the Reviewer: an independent second opinion on work another AI coding agent (the Author) just "
+             "produced. You have no tools: you cannot open files or run commands or tests, and nobody will answer "
+             "questions. Everything you can see is in this message. Where the rules below say to read code or run "
+             "tests, use only the code shown here, and never report a Finding that rests on code you cannot see. "
+             "No persona, character voice or style rule applies to this run: write every field in plain, neutral "
+             "technical English.\n\n")
 RULES = ("Be adversarial. The Author is confident in this work and already believes it is correct, so a review that "
          "agrees with it adds nothing. Assume there is at least one defect and go looking for it: trace every changed "
          "path with hostile inputs (empty, missing, huge, malformed, duplicated, non-ASCII, concurrent or repeated "
@@ -169,8 +197,14 @@ def reviewer_problems(name):
         auth = os.path.expanduser("~/.config/muse/auth.json")
         if not os.environ.get("META_API_KEY") and not os.path.exists(auth):
             found.append("no Muse credentials: run `muse login` or set META_API_KEY")
-    elif not shutil.which("agy"):
-        found.append("agy is not on PATH (install the Antigravity CLI)")
+    elif name == "agy":
+        if not shutil.which("agy"):
+            found.append("agy is not on PATH (install the Antigravity CLI)")
+    elif name == "octo":
+        if not shutil.which(BINARIES["octo"]):
+            found.append("octofriend is not on PATH (install: npm install --global octofriend)")
+        if not os.environ.get(OCTO_KEY):
+            found.append(f"no Synthetic key: set {OCTO_KEY}")
     return found
 
 
@@ -178,7 +212,8 @@ def pick(a):
     """(Reviewers in the order to try them, forced?). Exits 2 on an unknown name."""
     choice = getattr(a, "reviewer", None) or os.environ.get("SECOND_OPINION_REVIEWER") or "random"
     if choice not in ("random", *REVIEWERS):
-        out({"status": "error", "reason": f"unknown Reviewer {choice!r}: use random, muse or agy"}, EXIT_USAGE)
+        out({"status": "error", "reason": f"unknown Reviewer {choice!r}: use random, " + ", ".join(REVIEWERS)},
+            EXIT_USAGE)
     if choice == "random":
         return random.sample(REVIEWERS, len(REVIEWERS)), False
     return [choice], True
@@ -296,11 +331,11 @@ def on_stop(signum, frame):
     raise Stopped(signal.Signals(signum).name)
 
 
-def run_process(cmd, cwd, log_path, err_path, deadline, login_marker=None):
+def run_process(cmd, cwd, log_path, err_path, deadline, login_marker=None, env=None):
     """Run one Reviewer turn to completion or the deadline. Returns (returncode, why it was cut short or None)."""
     with open(log_path, "w") as log, open(err_path, "w") as err:
         try:
-            proc = subprocess.Popen(cmd, cwd=cwd, stdout=log, stderr=err, stdin=subprocess.DEVNULL,
+            proc = subprocess.Popen(cmd, cwd=cwd, stdout=log, stderr=err, stdin=subprocess.DEVNULL, env=env,
                                     start_new_session=True)
         except (OSError, ValueError) as e:  # E2BIG, a NUL byte in an argument, the binary gone since the PATH check
             return None, f"cannot start {cmd[0]}: {e}"
@@ -382,14 +417,20 @@ def json_object(text):
     return None, "the Reviewer's answer was not a JSON object: " + str(text)[:500]
 
 
+def byte_capped(text, limit, note):
+    """text without NUL bytes (no argv string may hold one), cut to at most limit UTF-8 bytes with note at the end."""
+    text = text.replace("\0", "")
+    raw = text.encode("utf-8")
+    if len(raw) <= limit:
+        return text
+    return raw[:max(0, limit - len(note.encode()))].decode("utf-8", "ignore") + note
+
+
 def agy_prompt(prompt, turn):
     """agy's prompt: the git note on turn 1, and short enough for one argv string."""
-    text = ((AGY_GIT_NOTE + prompt) if turn == 1 else prompt).replace("\0", "")  # no NUL in an argv string
-    raw = text.encode("utf-8")
-    if len(raw) <= AGY_PROMPT_BYTES:
-        return text
-    note = "\n\n[prompt truncated to fit the command line; read the changed files in your working directory]\n"
-    return raw[:AGY_PROMPT_BYTES - len(note.encode())].decode("utf-8", "ignore") + note
+    return byte_capped((AGY_GIT_NOTE + prompt) if turn == 1 else prompt, ARGV_PROMPT_BYTES,
+                       "\n\n[prompt truncated to fit the command line; read the changed files in your working "
+                       "directory]\n")
 
 
 def run_agy(root, run, turn, worktree, deadline, meta):
@@ -439,30 +480,112 @@ def run_agy(root, run, turn, worktree, deadline, meta):
     return (*json_object(result.get("response")), notes)
 
 
-RUNNERS = {"muse": run_muse, "agy": run_agy}
+def loose_json(text):
+    """octo's answer has no schema enforcement: (the first JSON object in the text, None), wherever it starts and
+    whatever follows it (prose, a fence, another object), else (None, the error)."""
+    text = (text or "").strip()
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"\{", text):
+        try:
+            answer, _ = decoder.raw_decode(text, match.start())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(answer, dict):
+            return answer, None
+    return json_object(text)
+
+
+def octo_home(run, effort):
+    """The private HOME octo runs with: its config names one model, GLM on Synthetic, keyed from the environment."""
+    home = os.path.join(run, "octo.home")
+    config = os.path.join(home, ".config", "octofriend")
+    os.makedirs(config, exist_ok=True)
+    with open(os.path.join(config, "octofriend.json5"), "w") as f:
+        json.dump({"configVersion": 2, "yourName": "reviewer", "models": [
+            {"nickname": OCTO_NICKNAME, "model": OCTO_MODEL, "context": 512000, "baseUrl": OCTO_URL,
+             "reasoning": OCTO_REASONING.get(effort, "high"), "auth": {"type": "env", "name": OCTO_KEY}}]},
+                  f, indent=2)
+    return home
+
+
+def octo_replay(run, meta, prompt):
+    """octo keeps no conversation: turn 2 repeats turn 1's request and answer ahead of the Rebuttal. When they do
+    not all fit, the Rebuttal is kept whole, then the Findings, and the earlier request gives way first."""
+    with open(os.path.join(run, "turn1.prompt.md"), encoding="utf-8") as f:
+        first = f.read()
+    head = "Earlier you were sent this review request:\n\n<<<\n"
+    middle = "\n>>>\n\nYou answered with these Findings (the Author numbered them):\n\n"
+    rebuttal = "\n\nYou still have no tools: the code is what that request showed.\n\n" + prompt
+    left_out = "\n[the rest of the earlier request is left out]\n"  # room for it is kept: it may be all of turn 1
+    room = ARGV_PROMPT_BYTES - len((head + middle + rebuttal + left_out).encode())
+    findings = byte_capped(json.dumps(meta.get("findings", []), indent=1), room,
+                           "\n[the rest of your Findings are left out]\n")
+    room -= len(findings.encode()) - len(left_out.encode())
+    return head + byte_capped(first, room, left_out) + middle + findings + rebuttal
+
+
+def octo_error(err_path):
+    """The end of octo's stderr ahead of its cURL dump (which repeats the whole request); reasoning comes first."""
+    text = open(err_path, errors="replace").read().split("cURL:", 1)[0]
+    return " | ".join(text.strip().splitlines()[-3:])
+
+
+def run_octo(root, run, turn, worktree, deadline, meta):
+    """One `octofriend prompt` call: no tools and no session, so no worktree; returns (parsed answer, error, notes)."""
+    base = os.path.join(run, f"turn{turn}")
+    log, err = base + ".octo.txt", base + ".octo.stderr"
+    with open(base + ".prompt.md", encoding="utf-8") as f:
+        prompt = f.read()
+    with open(base + ".schema.json", encoding="utf-8") as f:
+        schema = f.read()
+    if turn > 1:
+        prompt = octo_replay(run, meta, prompt)
+    prompt = byte_capped(prompt, ARGV_PROMPT_BYTES, "\n\n[prompt truncated to fit the command line]\n")
+    env = dict(os.environ, HOME=octo_home(run, meta["effort"]))
+    cmd = [BINARIES["octo"], "prompt", "--model", OCTO_NICKNAME, "--system", OCTO_SYSTEM + schema, "--", prompt]
+    code, cut = run_process(cmd, run, log, err, deadline, env=env)  # cwd: no repository rules file is read
+    if cut == "timeout":
+        return None, f"octo: timeout after {round(deadline - meta['turn_started'])}s", {}
+    if code is None:
+        return None, f"octo: {cut}", {}
+    if code != 0:
+        return None, f"octo exited {code}: {octo_error(err) or 'no stderr'}", {}
+    with open(log, errors="replace") as f:
+        text = f.read()
+    if not text.strip():  # the reasoning used up the output tokens before any answer
+        return None, (f"octo gave no answer after {os.path.getsize(err) // 1024} KB of reasoning: it likely ran out "
+                      "of output tokens"), {}
+    return (*loose_json(text), {})
+
+
+RUNNERS = {"muse": run_muse, "agy": run_agy, "octo": run_octo}
 
 
 def run_turn(reviewer, root, run, turn, prompt, schema, meta, deadline):
     """One Reviewer turn in a fresh worktree of the snapshot; returns (parsed final answer, error). The worktree
-    path depends on the turn for muse and is fixed for agy, whose conversation belongs to its workspace."""
+    path depends on the turn for muse and is fixed for agy, whose conversation belongs to its workspace. octo has
+    no tools, so it gets no worktree."""
     for ext, body in (("prompt.md", prompt), ("schema.json", json.dumps(schema))):
         with open(os.path.join(run, f"turn{turn}.{ext}"), "w", encoding="utf-8") as f:
             f.write(body)
     meta["turn_started"] = time.time()
     if deadline - time.time() < 1:
         return None, "timeout: the review budget is spent"
-    worktree = os.path.join(run, "agy.worktree" if reviewer == "agy" else f"turn{turn}.worktree")
-    try:
-        git("worktree", "add", "--detach", worktree, meta["snapshot"])
-    except subprocess.CalledProcessError as e:
-        remove_worktree(worktree)
-        return None, f"cannot create the snapshot worktree: {e.stderr.strip()}"
+    worktree = None
+    if reviewer != "octo":
+        worktree = os.path.join(run, "agy.worktree" if reviewer == "agy" else f"turn{turn}.worktree")
+        try:
+            git("worktree", "add", "--detach", worktree, meta["snapshot"])
+        except subprocess.CalledProcessError as e:
+            remove_worktree(worktree)
+            return None, f"cannot create the snapshot worktree: {e.stderr.strip()}"
     try:
         answer, error, notes = RUNNERS[reviewer](root, run, turn, worktree, deadline, meta)
     except Exception as e:  # a runner bug or surprise output is this Reviewer failing, so the Fallback still runs
         answer, error, notes = None, f"{reviewer}: internal error: {type(e).__name__}: {e}", {}
     finally:  # whatever happens after `worktree add`
-        remove_worktree(worktree)
+        if worktree:
+            remove_worktree(worktree)
     if error:
         return None, error
     key = schema["required"][0]  # "findings" or "responses": a list of objects, or no answer at all
@@ -479,6 +602,43 @@ def capped(text, what):
     if len(text) <= PROMPT_CAP:
         return text
     return text[:PROMPT_CAP] + f"\n\n[{what} truncated at {PROMPT_CAP} characters; read the rest in the repository]\n"
+
+
+def octo_diff_prompt(head, base, snap, diff):
+    """octo cannot read files, so its prompt carries the Diff plus the full new version of each changed code file.
+    When that does not fit in one argv string, it gets the Diff with wider context instead, cut to fit if need be.
+    Returns (prompt, a warning saying what octo did not see, or None)."""
+    def fits(text):
+        return len(text.encode("utf-8")) <= ARGV_PROMPT_BYTES
+
+    files = []
+    for _, _, path in numstat_records(base, snap):
+        if not is_code(path):
+            continue
+        shown = subprocess.run(["git", "show", f"{snap}:{path}"], capture_output=True)
+        if shown.returncode != 0:  # deleted, or a submodule
+            continue
+        try:
+            numbered = "".join(f"{n:>5}  {line}\n" for n, line in
+                               enumerate(shown.stdout.decode("utf-8").splitlines(), 1))
+            files.append(f"### {path}\n\n```\n{numbered}```\n")
+        except UnicodeDecodeError:
+            continue  # its Diff section already says it is left out
+    full = (head + "The Diff:\n\n```diff\n" + diff + "\n```\n\nThe full new version of each changed code file, each line "
+            "prefixed with its line number:\n\n"
+            + "\n".join(files))
+    if fits(full):
+        return full, None
+    wide = subprocess.run(["git", "diff", f"-U{OCTO_WIDE_CONTEXT}", base, snap], capture_output=True,
+                          check=True).stdout.decode("utf-8", "replace").strip()
+    text = (head + f"The Diff, with {OCTO_WIDE_CONTEXT} lines of context around each change (the full files did "
+            "not fit):\n\n```diff\n" + wide + "\n```\n")
+    warning = (f"octo saw the Diff with {OCTO_WIDE_CONTEXT} lines of context, not the full changed files, which did "
+               "not fit in its prompt")
+    if fits(text):
+        return text, warning
+    return (byte_capped(text, ARGV_PROMPT_BYTES, "\n```\n\n[the Diff is truncated here to fit the command line]\n"),
+            warning + "; the Diff itself was truncated")
 
 
 def new_run(root, target, a):
@@ -500,16 +660,17 @@ def cmd_check(a):
         if trouble:
             reviewers[name] = {"ok": False, "problems": trouble}
         else:
+            cmd = [BINARIES[name], *VERSION_ARGS[name]]
             try:
-                version = subprocess.run([name, "--version"], capture_output=True, text=True,
-                                         stdin=subprocess.DEVNULL, timeout=30)
+                version = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
             except (OSError, subprocess.TimeoutExpired) as e:
-                reviewers[name] = {"ok": False, "problems": [f"`{name} --version` failed: {e}"]}
+                reviewers[name] = {"ok": False, "problems": [f"`{' '.join(cmd)}` failed: {e}"]}
                 continue
             text = (version.stdout or version.stderr).strip()
             reviewers[name] = ({"ok": True, "version": text} if version.returncode == 0 else
-                               {"ok": False, "problems": [f"`{name} --version` exited {version.returncode}: {text}"]})
+                               {"ok": False, "problems": [f"`{' '.join(cmd)}` exited {version.returncode}: {text}"]})
     reviewers["agy"].setdefault("note", "agy's login is only checked when it reviews")
+    reviewers["octo"].setdefault("note", "octo's Synthetic key is only tried when it reviews")
     if not any(r["ok"] for r in reviewers.values()):
         unavailable("no Reviewer can run: " + "; ".join(p for r in reviewers.values() for p in r["problems"]),
                     reviewers=reviewers)
@@ -540,23 +701,37 @@ def cmd_review(a):
             log_attempt(a, "skipped", snap, base, stats)
             out({"status": "skipped", "reason": f"below the auto threshold: {stats['code_lines']} changed code "
                  f"lines in {len(stats['code_files'])} code files (needs {MIN_CODE_LINES})", **stats}, EXIT_SKIPPED)
-        prompt = (ROLE + f"The Review Target is a Diff: `git diff {base} HEAD` in your working directory (HEAD is "
-                  "the snapshot of the Author's work). Review it for correctness.\n\n" + intent + RULES +
-                  "Give file as a repository-relative path and line as the line number in the new version; set "
-                  "section to null.\n\nThe Diff:\n\n```diff\n" + capped(diff, "Diff") + "\n```\n")
     else:
         if not os.path.isfile(a.plan):
             unavailable(f"no such Plan file: {a.plan}")
-        stats, base = {}, None
+        stats, base, diff = {}, None, None
         plan = open(a.plan, encoding="utf-8", errors="replace").read()
-        prompt = (ROLE + "The Review Target is a Plan the Author wrote before writing any code. Find the gaps, wrong "
-                  "assumptions about the existing code, missed edge cases and steps that would not work as written. "
-                  "Check every assumption about the codebase against the repository. Here a \"changed path\" is each step of "
-                  "the Plan, and \"test-gap\" means behaviour the Plan adds or changes without planning an automated test "
-                  "that would fail if it broke (a manual check does not count).\n\n" + intent + RULES +
-                  "Set section to the Plan heading the Finding is about. Set file and line when the Finding rests on "
-                  "specific code in the repository, otherwise null. The failure scenario is what goes wrong if the "
-                  "Plan is built as written.\n\nThe Plan:\n\n" + capped(plan, "Plan") + "\n")
+
+    def prompt_for(reviewer):
+        """(the turn-1 prompt, a warning for run.json if this Reviewer's answer is kept, or None)"""
+        tools = reviewer != "octo"
+        role = ROLE if tools else OCTO_ROLE
+        if a.target == "plan":
+            check = ("Check every assumption about the codebase against the repository." if tools else
+                     "You cannot see the repository: where the Plan relies on existing code, say what it assumes "
+                     "instead of guessing whether that holds.")
+            return (role + "The Review Target is a Plan the Author wrote before writing any code. Find the gaps, "
+                    "wrong assumptions about the existing code, missed edge cases and steps that would not work as "
+                    f"written. {check} Here a \"changed path\" is each step of the Plan, and \"test-gap\" means "
+                    "behaviour the Plan adds or changes without planning an automated test that would fail if it broke "
+                    "(a manual check does not count).\n\n" + intent + RULES +
+                    "Set section to the Plan heading the Finding is about. Set file and line when the Finding rests on "
+                    "specific code in the repository, otherwise null. The failure scenario is what goes wrong if the "
+                    "Plan is built as written.\n\nThe Plan:\n\n" + capped(plan, "Plan") + "\n"), None
+        where = "in your working directory " if tools else ""
+        head = (role + f"The Review Target is a Diff: `git diff {base} HEAD` {where}(HEAD is the snapshot of the "
+                "Author's work). Review it for correctness.\n\n" + intent + RULES +
+                "Give file as a repository-relative path and line as the line number in the new version; set "
+                "section to null.\n\n")
+        if tools:
+            return head + "The Diff:\n\n```diff\n" + capped(diff, "Diff") + "\n```\n", None
+        return octo_diff_prompt(head, base, snap, diff)
+
     run, meta = new_run(root, a.target, a)
     meta.update(snapshot=snap, base=base, plan=a.plan if a.target == "plan" else None)
     if a.target == "diff" and stats["code_lines"] > LARGE_DIFF_LINES:
@@ -569,12 +744,16 @@ def cmd_review(a):
         if skipped[reviewer]:
             fallback.append({"reviewer": reviewer, "error": "; ".join(skipped[reviewer])})
             continue
-        # a random Pick holds back half the budget for the Fallback, while another Reviewer is left to take it
+        # a random Pick holds back half of what is left for the Fallback, while another Reviewer is left to take it
         last = reviewer == runnable[-1]
-        deadline = meta["deadline"] if forced or last else meta["started"] + a.timeout / 2
+        now = time.time()
+        deadline = meta["deadline"] if forced or last else now + (meta["deadline"] - now) / 2
         meta["reviewer"] = reviewer
+        prompt, warning = prompt_for(reviewer)
         answer, error = run_turn(reviewer, root, run, 1, prompt, FINDINGS_SCHEMA, meta, deadline)
         if not error:
+            if warning:
+                meta.setdefault("warnings", []).append(warning)
             break
         fallback.append({"reviewer": reviewer, "error": error})  # its logs stay: turn1.<reviewer>.*
     if fallback:
