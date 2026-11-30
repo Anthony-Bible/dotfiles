@@ -883,6 +883,33 @@ else:
 print(json.dumps({"payload_type": "run.terminal.completed",
                   "payload": {"terminal": "completed", "text": json.dumps(answer)}}))
 """
+FAKE_OCTO_PY = r"""#!/usr/bin/env python3
+import json, os, sys, time
+argv = sys.argv[1:]
+if os.environ.get("FAKE_OCTO_LOG"):
+    config = os.path.join(os.environ.get("HOME", ""), ".config", "octofriend", "octofriend.json5")
+    with open(os.environ["FAKE_OCTO_LOG"], "a") as f:
+        f.write(json.dumps({"argv": argv, "cwd": os.getcwd(), "pid": os.getpid(), "home": os.environ.get("HOME"),
+                            "config": json.load(open(config)) if os.path.exists(config) else None}) + "\n")
+if argv[:1] == ["version"]:
+    print("0.0.53"); sys.exit(0)
+mode = os.environ.get("FAKE_OCTO_MODE", "ok")
+print("Let me think about this diff...", file=sys.stderr)  # the reasoning stream goes to stderr
+if mode == "hang":
+    time.sleep(60)
+if mode == "fail":
+    print("Error: 429 Too Many Requests", file=sys.stderr)
+    print("cURL: curl -X POST 'https://api.synthetic.new/v1/chat/completions' -d SECRET-PROMPT-BODY", file=sys.stderr)
+    sys.exit(1)
+if os.environ.get("FAKE_OCTO_RAW"):
+    print(open(os.environ["FAKE_OCTO_RAW"]).read()); sys.exit(0)
+system = argv[argv.index("--system") + 1]
+if '"responses"' in system:
+    answer = {"responses": [{"finding_id": 1, "stance": "concede", "argument": "octo concedes"}]}
+else:
+    answer = json.load(open(os.environ["FAKE_ANSWER"])) if os.environ.get("FAKE_ANSWER") else {"findings": []}
+print(json.dumps(answer))
+"""
 
 
 class Pick(unittest.TestCase):
@@ -893,7 +920,7 @@ class Pick(unittest.TestCase):
         self.repo = os.path.join(self.tmp.name, "repo")
         self.bin = os.path.join(self.tmp.name, "bin")
         os.makedirs(self.bin)
-        for name, body in (("agy", FAKE_AGY_PY), ("muse", FAKE_MUSE_PY)):
+        for name, body in (("agy", FAKE_AGY_PY), ("muse", FAKE_MUSE_PY), ("octofriend", FAKE_OCTO_PY)):
             path = os.path.join(self.bin, name)
             with open(path, "w") as f:
                 f.write(body)
@@ -901,11 +928,13 @@ class Pick(unittest.TestCase):
         # PATH holds only the fakes and the system tools: a real agy or muse is never reached
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("SECOND_OPINION_", "FAKE_"))}
         self.env.update(PATH=os.pathsep.join([self.bin, os.path.dirname(sys.executable), "/usr/bin", "/bin"]),
-                        HOME=self.tmp.name, META_API_KEY="fake", GIT_CONFIG_GLOBAL=os.devnull,
+                        HOME=self.tmp.name, META_API_KEY="fake", SYNTHETIC_API_KEY="fake",
+                        GIT_CONFIG_GLOBAL=os.devnull,
                         GIT_CONFIG_SYSTEM=os.devnull, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
                         GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t",
                         FAKE_AGY_LOG=os.path.join(self.tmp.name, "agy.log"),
-                        FAKE_MUSE_LOG=os.path.join(self.tmp.name, "muse.log"))
+                        FAKE_MUSE_LOG=os.path.join(self.tmp.name, "muse.log"),
+                        FAKE_OCTO_LOG=os.path.join(self.tmp.name, "octo.log"))
         os.makedirs(self.repo)
         subprocess.run(["git", "init", "-q"], cwd=self.repo, env=self.env, check=True)
         subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "init"], cwd=self.repo, env=self.env, check=True)
@@ -987,22 +1016,27 @@ class Pick(unittest.TestCase):
         self.assertEqual((code, result["status"]), (3, "unavailable"), result)
         self.assertEqual(self.calls("muse"), [])
 
-    def until_broken_goes_first(self, broken, tries=24, args=(), **env):
-        """Random Reviews until one tried the broken Reviewer first; every one must still succeed with the other."""
-        working = "muse" if broken == "agy" else "agy"
-        for _ in range(tries):  # the broken one never goes first in 24 flips: 1 in 16 million
+    def until_broken_goes_first(self, broken, tries=40, args=(), **env):
+        """Random Reviews until one tried the broken Reviewer first; every one must still succeed with another."""
+        for _ in range(tries):  # first 1 time in 3, so never in 40 shuffles is about 1 in 10 million
             code, result = self.review(*args, **env)
-            self.assertEqual((code, result["status"], result["reviewer"]), (0, "ok", working), (env, result))
+            self.assertEqual((code, result["status"]), (0, "ok"), (env, result))
+            self.assertNotEqual(result["reviewer"], broken, result)
             if "fallback" in result:
                 self.assertEqual([f["reviewer"] for f in result["fallback"]], [broken])
                 return result
         self.fail(f"{broken} never went first")
 
+    def only(self, *names):
+        """A PATH holding just these fakes (a binary name each), plus the system tools."""
+        path = os.path.join(self.tmp.name, "only-" + "-".join(names))
+        os.makedirs(path, exist_ok=True)
+        for name in names:
+            shutil.copy(os.path.join(self.bin, name), path)
+        return self.env["PATH"].replace(self.bin, path)
+
     def test_property_a_random_pick_always_reaches_the_reviewer_that_works(self):
-        muse_only = os.path.join(self.tmp.name, "muse-only")
-        os.makedirs(muse_only)
-        shutil.copy(os.path.join(self.bin, "muse"), muse_only)
-        result = self.until_broken_goes_first("agy", PATH=self.env["PATH"].replace(self.bin, muse_only))
+        result = self.until_broken_goes_first("agy", PATH=self.only("muse", "octofriend"))
         self.assertIn("not on PATH", result["fallback"][0]["error"])
         self.until_broken_goes_first("agy", FAKE_AGY_MODE="fail")
         result = self.until_broken_goes_first("agy", FAKE_AGY_MODE="login")
@@ -1014,12 +1048,16 @@ class Pick(unittest.TestCase):
         result = self.until_broken_goes_first("muse", META_API_KEY="")  # HOME is empty: no Muse credentials
         self.assertIn("Muse credentials", result["fallback"][0]["error"])
 
+    def test_property_a_broken_octo_falls_back(self):
+        result = self.until_broken_goes_first("octo", FAKE_OCTO_MODE="fail")
+        self.assertIn("429", result["fallback"][0]["error"])
+        result = self.until_broken_goes_first("octo", SYNTHETIC_API_KEY="")
+        self.assertIn("SYNTHETIC_API_KEY", result["fallback"][0]["error"])
+
     def test_a_reviewer_skipped_after_the_one_that_reviewed_is_no_fallback(self):
-        muse_only = os.path.join(self.tmp.name, "muse-only")
-        os.makedirs(muse_only)
-        shutil.copy(os.path.join(self.bin, "muse"), muse_only)
-        for _ in range(24):
-            code, result = self.review(PATH=self.env["PATH"].replace(self.bin, muse_only))
+        muse_only = self.only("muse")
+        for _ in range(40):
+            code, result = self.review(PATH=muse_only)
             self.assertEqual(code, 0, result)
             if "fallback" not in result:
                 return  # muse went first and reviewed: agy being absent is nobody's Fallback
@@ -1036,13 +1074,13 @@ class Pick(unittest.TestCase):
         self.assertEqual((code, result["status"], result["reviewer"]), (0, "ok", "agy"), result)
         self.assertEqual(len(result["findings"]), 1)
 
-    def test_random_picks_use_both_reviewers(self):
-        seen = {self.review()[1]["reviewer"] for _ in range(12)}  # all one Reviewer: 1 in 2048
-        self.assertEqual(seen, {"muse", "agy"})
+    def test_random_picks_use_every_reviewer(self):
+        seen = {self.review()[1]["reviewer"] for _ in range(40)}  # one never picked: about 1 in 30 million
+        self.assertEqual(seen, {"muse", "agy", "octo"})
 
     def test_a_hung_first_pick_leaves_the_fallback_the_rest_of_the_budget(self):
-        result = self.until_broken_goes_first("agy", tries=12, args=("--timeout", "12"), FAKE_AGY_MODE="hang")
-        self.assertLessEqual(result["seconds"], 10)  # the hang got half of 12s, muse the rest
+        result = self.until_broken_goes_first("agy", args=("--timeout", "12"), FAKE_AGY_MODE="hang")
+        self.assertLessEqual(result["seconds"], 10)  # the hang got half of 12s, the next one the rest
         self.assertIn("timeout", result["fallback"][0]["error"])
 
     def test_an_answer_that_is_not_a_json_object_is_no_answer(self):
@@ -1091,6 +1129,7 @@ class Pick(unittest.TestCase):
 
     def test_a_lone_reviewer_gets_the_whole_budget(self):
         os.remove(os.path.join(self.bin, "muse"))
+        os.remove(os.path.join(self.bin, "octofriend"))
         code, result = self.review("--timeout", "12", FAKE_AGY_MODE="hang")
         self.assertEqual((code, result["status"]), (3, "unavailable"), result)
         seconds = int(re.search(r"timeout after (\d+)s", result["reason"]).group(1))
@@ -1098,6 +1137,7 @@ class Pick(unittest.TestCase):
 
     def test_check_rejects_a_reviewer_whose_version_fails(self):
         os.remove(os.path.join(self.bin, "muse"))
+        os.remove(os.path.join(self.bin, "octofriend"))
         code, result = self.run_cmd("check", FAKE_AGY_MODE="badversion")
         self.assertEqual((code, result["status"]), (3, "unavailable"), result)
 
@@ -1152,11 +1192,12 @@ class Pick(unittest.TestCase):
             f.write("#!/bin/sh\nprintf '\\377\\376 not utf-8\\n{\"payload_type\": null}\\n'\n")
         os.chmod(os.path.join(fake, "muse"), 0o755)
         shutil.copy(os.path.join(self.bin, "agy"), fake)
+        shutil.copy(os.path.join(self.bin, "octofriend"), fake)
         result = self.until_broken_goes_first("muse", PATH=self.env["PATH"].replace(self.bin, fake))
         self.assertIn("no final answer", result["fallback"][0]["error"])
 
     def test_a_small_budget_still_tries_the_first_pick(self):
-        result = self.until_broken_goes_first("agy", tries=12, args=("--timeout", "8"), FAKE_AGY_MODE="hang")
+        result = self.until_broken_goes_first("agy", args=("--timeout", "8"), FAKE_AGY_MODE="hang")
         self.assertIn("timeout after", result["fallback"][0]["error"])  # it ran, and was not skipped as spent
         self.assertEqual(len(self.calls("agy")), 1)
 
@@ -1192,12 +1233,12 @@ class Pick(unittest.TestCase):
         with open(os.path.join(self.repo, ".git", "second-opinion", "ledger.jsonl")) as f:
             self.assertEqual([json.loads(line)["status"] for line in f], ["unavailable", "unavailable"])
 
-    def test_both_down_is_unavailable_with_both_reasons(self):
-        code, result = self.review(FAKE_AGY_MODE="fail", FAKE_MUSE_MODE="fail")
+    def test_all_down_is_unavailable_with_every_reason(self):
+        code, result = self.review(FAKE_AGY_MODE="fail", FAKE_MUSE_MODE="fail", FAKE_OCTO_MODE="fail")
         self.assertEqual((code, result["status"]), (3, "unavailable"), result)
-        self.assertEqual(sorted(f["reviewer"] for f in result["fallback"]), ["agy", "muse"])
-        self.assertIn("agy", result["reason"])
-        self.assertIn("muse", result["reason"])
+        self.assertEqual(sorted(f["reviewer"] for f in result["fallback"]), ["agy", "muse", "octo"])
+        for name in ("agy", "muse", "octo"):
+            self.assertIn(name, result["reason"])
 
     def rebuttal_file(self):
         path = os.path.join(self.tmp.name, "rebuttal.json")
@@ -1238,21 +1279,210 @@ class Pick(unittest.TestCase):
         self.assertLessEqual(len(prompt.encode()), 120_000 + len("--print="))
         self.assertIn("truncated", prompt)
 
-    def test_check_is_ok_while_either_reviewer_can_run(self):
-        os.remove(os.path.join(self.bin, "agy"))
-        code, result = self.run_cmd("check")
-        self.assertEqual(code, 0, result)
-        self.assertEqual((result["reviewers"]["muse"]["ok"], result["reviewers"]["agy"]["ok"]), (True, False))
-        os.remove(os.path.join(self.bin, "muse"))
-        code, result = self.run_cmd("check")
+    def test_check_is_ok_while_any_reviewer_can_run(self):
+        names = {"muse": "muse", "agy": "agy", "octo": "octofriend"}
+        for alone, binary in names.items():
+            code, result = self.run_cmd("check", PATH=self.only(binary))
+            self.assertEqual(code, 0, result)
+            self.assertEqual({n: r["ok"] for n, r in result["reviewers"].items()},
+                             {n: n == alone for n in names}, result)
+        code, result = self.run_cmd("check", PATH=self.only("muse"), META_API_KEY="")
         self.assertEqual((code, result["status"]), (3, "unavailable"), result)
-
-    def test_check_is_ok_with_only_agy(self):
-        os.remove(os.path.join(self.bin, "muse"))
-        code, result = self.run_cmd("check")
+        code, result = self.run_cmd("check", SYNTHETIC_API_KEY="")
         self.assertEqual(code, 0, result)
-        self.assertEqual((result["reviewers"]["muse"]["ok"], result["reviewers"]["agy"]["ok"]), (False, True))
+        self.assertIn("SYNTHETIC_API_KEY", " ".join(result["reviewers"]["octo"]["problems"]))
 
+
+    def octo_prompt(self, call):
+        return call["argv"][call["argv"].index("--") + 1]
+
+    def test_a_forced_octo_review_sends_the_diff_and_full_files_to_glm_on_synthetic(self):
+        with open(os.path.join(self.repo, "main.go"), "w") as f:
+            f.write("package main\n\n// UNCHANGED-MARKER\nfunc main() {}\n")
+        subprocess.run(["git", "add", "-A"], cwd=self.repo, env=self.env, check=True)
+        subprocess.run(["git", "commit", "-qm", "base"], cwd=self.repo, env=self.env, check=True)
+        with open(os.path.join(self.repo, "main.go"), "a") as f:
+            f.write("".join(f"var v{n} = {n}\n" for n in range(20)))
+        self.answer_with_one_bug()
+        code, result = self.review("--reviewer", "octo")
+        self.assertEqual((code, result["status"], result["reviewer"]), (0, "ok", "octo"), result)
+        self.assertEqual([f["claim"] for f in result["findings"]], ["c"])
+        self.assertNotIn("warnings", result)
+        [call] = self.calls("octo")
+        self.assertEqual(call["argv"][:3], ["prompt", "--model", "reviewer"])
+        self.assertIn('"findings"', self.flag(call["argv"], "--system"))  # the schema rides in the system prompt
+        [model] = call["config"]["models"]
+        self.assertEqual((model["nickname"], model["model"], model["baseUrl"], model["auth"]),
+                         ("reviewer", "hf:zai-org/GLM-5.3", "https://api.synthetic.new/v1",
+                          {"type": "env", "name": "SYNTHETIC_API_KEY"}))
+        self.assertNotIn("claude", json.dumps(call["config"]).lower())
+        self.assertEqual(os.path.realpath(call["home"]), os.path.realpath(os.path.join(result["run"], "octo.home")))
+        self.assertEqual(os.path.realpath(call["cwd"]), os.path.realpath(result["run"]))
+        prompt = self.octo_prompt(call)
+        self.assertIn("You have no tools", prompt)
+        self.assertIn("+var v19 = 19", prompt)  # the Diff
+        self.assertIn("    3  // UNCHANGED-MARKER", prompt)  # far from any change: only the numbered full file has it
+        self.assertEqual(self.calls("muse") + self.calls("agy"), [])
+        listed = subprocess.run(["git", "worktree", "list"], cwd=self.repo, env=self.env, capture_output=True,
+                                text=True, check=True).stdout
+        self.assertEqual(len(listed.strip().splitlines()), 1, "octo needs no worktree")
+
+    def test_octo_gets_a_wider_diff_when_the_full_files_do_not_fit(self):
+        with open(os.path.join(self.repo, "big.go"), "w") as f:
+            f.write("".join(f"var v{n} = \"{'x' * 60}\"\n" for n in range(1000)))  # ~75k: Diff + file is ~150k
+        code, result = self.review("--reviewer", "octo")
+        self.assertEqual(code, 0, result)
+        prompt = self.octo_prompt(self.calls("octo")[0])
+        self.assertLessEqual(len(prompt.encode()), 120_000)
+        self.assertIn("full files did not fit", prompt)
+        self.assertNotIn("truncated", prompt)
+        [warning] = result["warnings"]
+        self.assertIn("25 lines of context", warning)
+
+    def test_octos_prompt_is_cut_to_one_argument_and_says_so(self):
+        with open(os.path.join(self.repo, "big.go"), "w") as f:
+            f.write("".join(f"var v{n} = \"{'x' * 60}\"\n" for n in range(4000)))  # ~290k characters
+        code, result = self.review("--reviewer", "octo")
+        self.assertEqual(code, 0, result)
+        prompt = self.octo_prompt(self.calls("octo")[0])
+        self.assertLessEqual(len(prompt.encode()), 120_000)
+        self.assertIn("truncated", prompt)
+        self.assertIn("truncated", result["warnings"][0])
+
+    def test_octo_answers_wrapped_in_prose_or_a_fence_are_parsed(self):
+        answer = {"findings": [{"file": "main.go", "line": 1, "section": None, "severity": "risk", "claim": "c",
+                                "evidence": "e {braces}", "failure_scenario": "f"}]}
+        raw = os.path.join(self.tmp.name, "raw.txt")
+        for text in ("```json\n" + json.dumps(answer, indent=2) + "\n```",
+                     "Here is my review:\n" + json.dumps(answer) + "\nThat is all.",
+                     json.dumps(answer) + "\nSee section {4.2.1}.",  # a later brace pair
+                     "Plan: {draft}\n" + json.dumps(answer) + "\n" + json.dumps({"x": 1})):
+            with open(raw, "w") as f:
+                f.write(text)
+            code, result = self.review("--reviewer", "octo", FAKE_OCTO_RAW=raw)
+            self.assertEqual((code, result["status"]), (0, "ok"), (text, result))
+            self.assertEqual([f["severity"] for f in result["findings"]], ["risk"])
+
+    def test_effort_becomes_octos_reasoning_effort(self):
+        for effort, level in {"minimal": "low", "low": "low", "medium": "high", "high": "high", "ultra": "high"}.items():
+            code, result = self.review("--reviewer", "octo", "--effort", effort)
+            self.assertEqual(code, 0, result)
+            self.assertEqual(self.calls("octo")[-1]["config"]["models"][0]["reasoning"], level)
+
+    def test_an_empty_octo_answer_says_the_reasoning_ran_out(self):
+        raw = os.path.join(self.tmp.name, "raw.txt")
+        with open(raw, "w") as f:
+            f.write("")
+        code, result = self.review("--reviewer", "octo", FAKE_OCTO_RAW=raw)
+        self.assertEqual((code, result["status"]), (3, "unavailable"), result)
+        self.assertIn("no answer after", result["reason"])
+
+    def test_an_octo_answer_without_json_is_no_answer(self):
+        raw = os.path.join(self.tmp.name, "raw.txt")
+        with open(raw, "w") as f:
+            f.write("I could not find any problems.")
+        code, result = self.review("--reviewer", "octo", FAKE_OCTO_RAW=raw)
+        self.assertEqual((code, result["status"]), (3, "unavailable"), result)
+        self.assertIn("not a JSON object", result["reason"])
+
+    def test_octos_failure_reaches_the_reason_without_its_request_dump(self):
+        code, result = self.review("--reviewer", "octo", FAKE_OCTO_MODE="fail")
+        self.assertEqual((code, result["status"]), (3, "unavailable"), result)
+        self.assertIn("429", result["reason"])
+        self.assertNotIn("SECRET-PROMPT-BODY", result["reason"])
+
+    def test_octo_without_a_key_is_unavailable_before_it_runs(self):
+        code, result = self.review("--reviewer", "octo", SYNTHETIC_API_KEY="")
+        self.assertEqual((code, result["status"]), (3, "unavailable"), result)
+        self.assertIn("SYNTHETIC_API_KEY", result["reason"])
+        self.assertEqual(self.calls("octo"), [])
+
+    def test_an_octo_rebuttal_replays_the_first_turn(self):
+        self.answer_with_one_bug()
+        _, result = self.review("--reviewer", "octo")
+        code, reply = self.run_cmd("rebut", result["run"], self.rebuttal_file(), SECOND_OPINION_REVIEWER="muse")
+        self.assertEqual((code, reply["reviewer"]), (0, "octo"), reply)
+        self.assertEqual(reply["responses"][0]["stance"], "concede")
+        first, second = self.calls("octo")
+        prompt = self.octo_prompt(second)
+        self.assertIn(self.octo_prompt(first), prompt)  # the earlier request, whole
+        self.assertIn('"claim": "c"', prompt)  # its answer
+        self.assertIn("the guard is two lines up", prompt)  # the Rebuttal
+        self.assertIn('"responses"', self.flag(second["argv"], "--system"))
+        self.assertEqual(self.calls("muse") + self.calls("agy"), [])
+
+    def test_an_octo_rebuttal_of_a_huge_first_turn_still_fits(self):
+        with open(os.path.join(self.repo, "big.go"), "w") as f:
+            f.write("".join(f"var v{n} = \"{'x' * 60}\"\n" for n in range(4000)))
+        self.answer_with_one_bug()
+        _, result = self.review("--reviewer", "octo")
+        code, reply = self.run_cmd("rebut", result["run"], self.rebuttal_file())
+        self.assertEqual(code, 0, reply)
+        prompt = self.octo_prompt(self.calls("octo")[1])
+        self.assertLessEqual(len(prompt.encode()), 120_000)
+        self.assertIn("the guard is two lines up", prompt)
+
+    def test_an_octo_rebuttal_with_huge_findings_keeps_the_rebuttal_whole(self):
+        path = os.path.join(self.tmp.name, "answer.json")
+        with open(path, "w") as f:
+            json.dump({"findings": [{"file": "main.go", "line": n, "section": None, "severity": "bug",
+                                     "claim": "c" * 400, "evidence": "e" * 400, "failure_scenario": "f"}
+                                    for n in range(1, 400)]}, f)  # ~330k of Findings
+        _, result = self.review("--reviewer", "octo", FAKE_ANSWER=path)
+        code, reply = self.run_cmd("rebut", result["run"], self.rebuttal_file())
+        self.assertEqual(code, 0, reply)
+        prompt = self.octo_prompt(self.calls("octo")[1])
+        self.assertLessEqual(len(prompt.encode()), 120_000)
+        self.assertTrue(prompt.rstrip().endswith("Author: the guard is two lines up"), prompt[-300:])
+        self.assertIn("the rest of your Findings are left out", prompt)
+
+    def test_octo_skips_deleted_and_non_utf8_files_in_the_full_file_section(self):
+        with open(os.path.join(self.repo, "old.go"), "w") as f:
+            f.write("package main\n")
+        with open(os.path.join(self.repo, "latin1.go"), "wb") as f:
+            f.write(b"// caf\xe9\n")
+        subprocess.run(["git", "add", "-A"], cwd=self.repo, env=self.env, check=True)
+        subprocess.run(["git", "commit", "-qm", "base"], cwd=self.repo, env=self.env, check=True)
+        os.remove(os.path.join(self.repo, "old.go"))
+        with open(os.path.join(self.repo, "latin1.go"), "ab") as f:
+            f.write(b"// na\xefve\n")
+        with open(os.path.join(self.repo, "new.go"), "w") as f:
+            f.write("package main // NEW-FILE\n")
+        code, result = self.review("--reviewer", "octo")
+        self.assertEqual((code, result["status"]), (0, "ok"), result)
+        prompt = self.octo_prompt(self.calls("octo")[0])
+        self.assertIn("### new.go", prompt)
+        self.assertNotIn("### old.go", prompt)
+        self.assertNotIn("### latin1.go", prompt)
+
+    def test_an_octo_plan_over_the_cap_is_cut_to_one_argument(self):
+        with open(os.path.join(self.repo, "PLAN.md"), "w") as f:
+            f.write("# Plan\n" + "".join(f"step {n}: {'y' * 70}\n" for n in range(2500)))  # ~200k
+        code, result = self.run_cmd("review", "plan", "PLAN.md", "--reviewer", "octo")
+        self.assertEqual(code, 0, result)
+        prompt = self.octo_prompt(self.calls("octo")[0])
+        self.assertLessEqual(len(prompt.encode()), 120_000)
+        self.assertIn("truncated", prompt)
+
+    def test_an_octo_plan_review_says_it_cannot_see_the_repository(self):
+        with open(os.path.join(self.repo, "PLAN.md"), "w") as f:
+            f.write("# Plan\nstep one\n")
+        code, result = self.run_cmd("review", "plan", "PLAN.md", "--reviewer", "octo")
+        self.assertEqual((code, result["status"]), (0, "ok"), result)
+        prompt = self.octo_prompt(self.calls("octo")[0])
+        self.assertIn("step one", prompt)
+        self.assertIn("cannot see the repository", prompt)
+
+    def test_each_fallback_gets_half_of_what_is_left(self):
+        for _ in range(30):  # muse last: 1 shuffle in 3
+            code, result = self.review("--timeout", "12", FAKE_AGY_MODE="hang", FAKE_OCTO_MODE="hang")
+            self.assertEqual((code, result["reviewer"]), (0, "muse"), result)
+            if len(result.get("fallback", [])) == 2:
+                first, second = (int(re.search(r"timeout after (\d+)s", f["error"]).group(1))
+                                 for f in result["fallback"])
+                self.assertEqual((first, second), (6, 3), result)  # half of 12, then half of the 6 left
+                return
+        self.fail("muse never went last")
 
 if __name__ == "__main__":
     unittest.main()
