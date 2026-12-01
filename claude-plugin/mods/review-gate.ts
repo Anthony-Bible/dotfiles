@@ -128,15 +128,23 @@ export const reviewChecks = (line: string): GateCheck[] => {
 }
 
 /** What the gate script printed, reduced to what the guard needs; undefined for anything that is not its JSON. */
-export const gateResult = (stdout: string): { required: boolean; codeLines: number; base?: string } | undefined => {
+export const gateResult = (
+  stdout: string,
+): { required: boolean; codeLines: number; base?: string; followup?: string } | undefined => {
   try {
     const r = JSON.parse(stdout) as unknown
     if (typeof r !== 'object' || r === null || typeof (r as { required?: unknown }).required !== 'boolean') return undefined
-    const { required, code_lines, base } = r as { required: boolean; code_lines?: unknown; base?: unknown }
+    const { required, code_lines, base, followup } = r as {
+      required: boolean
+      code_lines?: unknown
+      base?: unknown
+      followup?: unknown
+    }
     return {
       required,
       codeLines: typeof code_lines === 'number' ? code_lines : 0,
       base: typeof base === 'string' && base ? base : undefined,
+      followup: typeof followup === 'string' && followup ? followup : undefined,
     }
   } catch {
     return undefined
@@ -151,7 +159,9 @@ export const reviewVerdict = (run: { exitCode: number; stdout: string }, base?: 
     kind: 'deny',
     reason:
       `This PR's Diff has ${g.codeLines} changed code lines that no second-opinion Review covers. ` +
-      `Run the second-opinion skill (\`review diff --auto --base ${g.base ?? base ?? '<PR base branch>'} --intent …\`) first. ` +
+      (g.followup
+        ? `Most of it is reviewed: run a Follow-up of the rest (\`review diff --auto --followup ${g.followup} --intent …\`) first, not a whole-branch Review. `
+        : `Run the second-opinion skill (\`review diff --auto --base ${g.base ?? base ?? '<PR base branch>'} --intent …\`) first. `) +
       `${REVIEW_HATCH} bypasses this only when the user says so.`,
   }
 }

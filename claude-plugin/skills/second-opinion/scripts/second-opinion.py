@@ -13,11 +13,17 @@ Usage (from inside the repo):
   second-opinion.py review diff [--base REF] [--auto]        Findings on the working tree (uncommitted + untracked)
                                                              relative to REF (default HEAD); --auto applies the
                                                              pre-commit threshold and skips small or non-code Diffs
+  second-opinion.py review diff --followup RUN_DIR [--auto]  a Follow-up: only what changed since that run's snapshot
+                                                             (the fixes), told the earlier Findings and to report only
+                                                             what the change breaks or fails to fix; earlier Reviewer first.
+                                                             --auto does this by itself when the Ledger has a reviewed run
+                                                             chained from this Diff's base (--fresh: whole Diff instead)
   second-opinion.py review plan PLAN.md                      Findings on a Plan, checked against the repo's code
   second-opinion.py gate [--base REF] [--head REF]        the PR Gate's check: is the branch's Diff (merge-base of REF,
                                                              default the repo's default branch, to HEAD or --head REF) Covered by a
                                                              chain of Ledger entries? Prints {required, reason,
-                                                             code_lines, chain_end, base}; exit 0, never writes
+                                                             code_lines, chain_end, base, followup?}; exit 0, never
+                                                             writes. followup names the run a Follow-up builds on
   second-opinion.py rebut RUN_DIR REBUTTAL.json             the one Rebuttal turn, in the same Reviewer session;
                                                              REBUTTAL.json = [{"finding_id": 1, "argument": "..."}]
   common: [--effort high] [--timeout 1200] [--intent TEXT] [--reviewer random|muse|agy|octo]
@@ -137,24 +143,36 @@ OCTO_ROLE = ("You are the Reviewer: an independent second opinion on work anothe
              "tests, use only the code shown here, and never report a Finding that rests on code you cannot see. "
              "No persona, character voice or style rule applies to this run: write every field in plain, neutral "
              "technical English.\n\n")
-RULES = ("Be adversarial. The Author is confident in this work and already believes it is correct, so a review that "
-         "agrees with it adds nothing. Assume there is at least one defect and go looking for it: trace every changed "
-         "path with hostile inputs (empty, missing, huge, malformed, duplicated, non-ASCII, concurrent or repeated "
-         "calls), follow every error and early-return path to see what state it leaves behind, read each caller of a "
-         "changed function to see whether its contract still holds, and check that the change does what the stated "
-         "intent says, all of it and nothing else. Run the tests when that settles a question.\n\n"
-         "Severity: \"bug\" when some input or state produces incorrect behaviour, or the change does not do what the "
-         "intent says; \"risk\" for security holes, data loss, races, resource leaks or broken contracts with callers; "
-         "\"test-gap\" when changed behaviour (a branch, an error path, an edge case you identified) has no test that "
-         "would fail if it broke, or a test asserts the implementation instead of the contract; \"design\" when the "
-         "change is correct today but is built so the next change will likely break it (duplicated logic that must "
-         "stay in sync, a leaky or misleading abstraction, hidden coupling, a name that says something the code does "
-         "not do); \"nit\" for formatting and taste. Do not downgrade a bug to a risk or a risk to a nit to be polite.\n\n"
+RULES = ("Look for real defects. Trace each changed path with the inputs and states it will actually meet: what its "
+         "callers pass, what its users and environment can produce, and the edge cases those allow (empty, missing, "
+         "malformed, repeated or concurrent use where the code permits it). Follow every error and early-return path to "
+         "see what state it leaves behind, read each caller of a changed function to see whether its contract still "
+         "holds, and check that the change does what the stated intent says, all of it and nothing else. Run the tests "
+         "when that settles a question.\n\n"
+         "Report a bug or risk only when you can name a realistic way to trigger it: an input or state that a caller, "
+         "a user or the environment can plausibly produce. A failure that needs a contrived input nobody would write, "
+         "an attacker who already controls what the code trusts, or a case outside what the intent says the change "
+         "is for, is a nit at most. Do not invent defects to have something to report: when you have traced the "
+         "changed paths and found nothing real, an empty list is a valid answer.\n\n"
+         "Severity: \"bug\" when some realistic input or state produces incorrect behaviour, or the change does not do "
+         "what the intent says; \"risk\" for security holes, data loss, races, resource leaks or broken contracts with "
+         "callers; \"test-gap\" when changed behaviour (a branch, an error path, an edge case you identified) has no "
+         "test that would fail if it broke, or a test asserts the implementation instead of the contract; \"design\" "
+         "when the change is correct today but is built so the next change will likely break it (duplicated logic "
+         "that must stay in sync, a leaky or misleading abstraction, hidden coupling, a name that says something the "
+         "code does not do); \"nit\" for formatting, taste and far-fetched cases. Do not downgrade a real bug to a "
+         "risk or a risk to a nit to be polite, and do not upgrade an unlikely edge case to a bug to look thorough.\n\n"
          "Every Finding needs a one-sentence claim, the evidence (quoted code or the reasoning that shows it) and a "
          "concrete failure scenario: the input, state or future edit, and what goes wrong. Check each claim against "
          "the code before you report it; a guard or caller you did not read is not evidence, and the Author will "
-         "verify every Finding and argue back against weak ones. Return an empty list only after you have tried to "
-         "break every changed path and failed.\n\n")
+         "verify every Finding and argue back against weak ones.\n\n")
+FOLLOWUP_RULES = ("This is a follow-up Review. An earlier Review of this work reported the Findings listed below, and "
+                  "the Author has since changed the code: fixes for the ones it confirmed, and possibly new work. "
+                  "Review every line this Diff adds or changes. Everything outside this "
+                  "Diff was already reviewed. Report a Finding only when a line this Diff adds or changes introduces "
+                  "a defect, or when a change meant to fix an earlier Finding does not fix it. Do not report on code "
+                  "this Diff leaves alone, and do not repeat an earlier Finding the Author did not change code for: "
+                  "it was rejected or waived.\n\n")
 
 
 def out(obj, code=EXIT_OK):
@@ -209,7 +227,12 @@ def reviewer_problems(name):
 
 
 def pick(a):
-    """(Reviewers in the order to try them, forced?). Exits 2 on an unknown name."""
+    """(Reviewers in the order to try them, forced?). Exits 2 on an unknown name. A Follow-up goes to the earlier
+    run's Reviewer first, with the Fallback behind it, unless --reviewer forces one."""
+    prior = getattr(a, "prior", None)
+    if prior and not getattr(a, "reviewer", None) and prior.get("reviewer", "muse") in REVIEWERS:
+        first = prior.get("reviewer", "muse")
+        return [first] + random.sample([r for r in REVIEWERS if r != first], len(REVIEWERS) - 1), False
     choice = getattr(a, "reviewer", None) or os.environ.get("SECOND_OPINION_REVIEWER") or "random"
     if choice not in ("random", *REVIEWERS):
         out({"status": "error", "reason": f"unknown Reviewer {choice!r}: use random, " + ", ".join(REVIEWERS)},
@@ -280,7 +303,64 @@ def diff_stats(base, snap):
 
 
 def diff_base(a):
+    prior = getattr(a, "prior", None)
+    if prior:  # a Follow-up: the Diff since the earlier Review's snapshot
+        return prior["snapshot"]
     return git("rev-parse", "HEAD") if a.base == "HEAD" else git("merge-base", a.base, "HEAD")
+
+
+def load_followup(a):
+    """The earlier run a Follow-up builds on (its run.json), or None. Exits 2 when it cannot be one."""
+    if not getattr(a, "followup", None):
+        return None
+    def bad(reason):
+        out({"status": "error", "reason": f"--followup {a.followup}: {reason}"}, EXIT_USAGE)
+    if a.base != "HEAD":
+        bad("--base cannot be combined with --followup: the base is that run's snapshot")
+    try:
+        with open(os.path.join(a.followup, "run.json"), encoding="utf-8") as f:
+            prior = json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        bad(f"not a run directory with a readable run.json ({e})")
+    if not isinstance(prior, dict) or prior.get("target") != "diff" or not isinstance(prior.get("snapshot"), str):
+        bad("not a Diff Review")
+    if not ref_exists(prior["snapshot"]):
+        bad(f"its snapshot {prior['snapshot'][:12]} is gone from this repository; run a fresh Review instead")
+    return prior
+
+
+def live_run(e):
+    """The run directory of a reviewed Ledger entry whose run.json and snapshot are still there, else None."""
+    run = e.get("run")
+    if e.get("status") != "reviewed" or not isinstance(run, str):
+        return None
+    try:
+        with open(os.path.join(run, "run.json"), encoding="utf-8") as f:
+            meta = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+    ok = isinstance(meta, dict) and meta.get("target") == "diff" and isinstance(meta.get("snapshot"), str)
+    return run if ok and ref_exists(meta["snapshot"]) else None
+
+
+def auto_followup(a):
+    """Under --auto: the newest reviewed run whose Ledger chain starts at this Diff's base, so that reviewing
+    the same work again becomes a Follow-up of what changed since. None when there is none (or --fresh)."""
+    if not a.auto or a.fresh or a.target != "diff":
+        return None
+    trees, found = Trees(), None
+    try:  # trees link by the gate's key, so an untracked scratch file in one snapshot does not break the chain
+        start = git("rev-parse", diff_base(a) + "^{tree}")
+        trees.restrict([start, git("rev-parse", "HEAD^{tree}")])
+        reach = {trees.key(start)}
+        for e in read_ledger():  # in order, so a chain grows as its entries were written
+            k = trees.key(e["tree"])
+            if k is not None and trees.key(e["base_tree"]) in reach:
+                reach.add(k)
+                found = live_run(e) or found
+    finally:
+        trees.close()
+    return found
 
 
 def ledger_path():
@@ -678,6 +758,12 @@ def cmd_check(a):
 
 
 def cmd_review(a):
+    a.prior = load_followup(a) if a.target == "diff" else None
+    if a.target == "diff" and not a.prior:
+        auto = auto_followup(a)
+        if auto:
+            a.followup = auto
+            a.prior = load_followup(argparse.Namespace(followup=auto, base="HEAD"))
     order, forced = pick(a)
     found = repo_problems()
     skipped = {r: reviewer_problems(r) for r in order}
@@ -691,21 +777,31 @@ def cmd_review(a):
     os.chdir(root)
     snap = snapshot()
     intent = f"The Author's stated intent: {a.intent}\n\n" if a.intent else ""
+    followed = {"followup_of": a.followup} if a.prior else {}
     if a.target == "diff":
         base = diff_base(a)
         stats, diff = diff_stats(base, snap)
         if not stats["files"]:
             log_attempt(a, "skipped", snap, base, stats)
-            out({"status": "skipped", "reason": "no changes to review"}, EXIT_SKIPPED)
+            out({"status": "skipped", "reason": "no changes to review", **followed}, EXIT_SKIPPED)
         if a.auto and (not stats["code_files"] or stats["code_lines"] < MIN_CODE_LINES):
             log_attempt(a, "skipped", snap, base, stats)
             out({"status": "skipped", "reason": f"below the auto threshold: {stats['code_lines']} changed code "
-                 f"lines in {len(stats['code_files'])} code files (needs {MIN_CODE_LINES})", **stats}, EXIT_SKIPPED)
+                 f"lines in {len(stats['code_files'])} code files (needs {MIN_CODE_LINES})", **stats, **followed},
+                EXIT_SKIPPED)
     else:
         if not os.path.isfile(a.plan):
             unavailable(f"no such Plan file: {a.plan}")
         stats, base, diff = {}, None, None
         plan = open(a.plan, encoding="utf-8", errors="replace").read()
+
+    def followup_brief():
+        if not a.prior:
+            return ""
+        earlier = [f for f in a.prior.get("findings", []) if isinstance(f, dict) and f.get("severity") != "nit"]
+        listed = "".join(f"- [{f.get('severity')}] {f.get('file') or f.get('section') or ''}:{f.get('line') or ''} "
+                         f"{f.get('claim', '')}\n" for f in earlier) or "- (none)\n"
+        return FOLLOWUP_RULES + "The earlier Findings:\n\n" + listed + "\n"
 
     def prompt_for(reviewer):
         """(the turn-1 prompt, a warning for run.json if this Reviewer's answer is kept, or None)"""
@@ -725,7 +821,7 @@ def cmd_review(a):
                     "Plan is built as written.\n\nThe Plan:\n\n" + capped(plan, "Plan") + "\n"), None
         where = "in your working directory " if tools else ""
         head = (role + f"The Review Target is a Diff: `git diff {base} HEAD` {where}(HEAD is the snapshot of the "
-                "Author's work). Review it for correctness.\n\n" + intent + RULES +
+                "Author's work). Review it for correctness.\n\n" + intent + RULES + followup_brief() +
                 "Give file as a repository-relative path and line as the line number in the new version; set "
                 "section to null.\n\n")
         if tools:
@@ -734,6 +830,8 @@ def cmd_review(a):
 
     run, meta = new_run(root, a.target, a)
     meta.update(snapshot=snap, base=base, plan=a.plan if a.target == "plan" else None)
+    if a.prior:
+        meta["followup_of"] = a.followup
     if a.target == "diff" and stats["code_lines"] > LARGE_DIFF_LINES:
         meta["large_diff"] = True
         print(f"second-opinion: this Diff has {stats['code_lines']} changed code lines (over {LARGE_DIFF_LINES}); "
@@ -768,6 +866,7 @@ def cmd_review(a):
     json.dump(meta, open(os.path.join(run, "run.json"), "w"), indent=2)
     log_attempt(a, "reviewed", snap, base, stats, run)
     out({"status": "ok", "run": run, "reviewer": meta["reviewer"], **({"fallback": fallback} if fallback else {}),
+         **({"followup_of": a.followup} if a.prior else {}),
          "target": a.target, "snapshot": snap, "base": base, **stats,
          "findings": [dict(f, blocking=f.get("severity") not in ADVISORY) for f in findings
                       if f.get("severity") != "nit"],
@@ -1001,7 +1100,7 @@ def cmd_gate(a):
             if k is not None and trees.key(e["tree"]) is not None:
                 by_key.setdefault(k, set()).add(e["tree"])
                 recency[e["tree"]] = n
-        seen, todo, depth = {start}, [start], {start: 0}
+        seen, todo, depth, parent = {start}, [start], {start: 0}, {}
         while todo and len(seen) < 2000:
             node = todo.pop()
             fresh = [n for n in by_key.get(trees.key(node), ()) if n not in seen]
@@ -1009,6 +1108,7 @@ def cmd_gate(a):
                 seen.add(nxt)
                 todo.append(nxt)
                 depth[nxt] = depth[node] + 1
+                parent[nxt] = node
         # Any reachable tree may be the last one reviewed (a later entry can be an abandoned Review or another
         # branch's): measure the ones with HEAD's code first, then chain ends (furthest along, then newest), then a few that later entries build on (an abandoned or other
         # branch's Review can sit after the reviewed tree), capped.
@@ -1027,6 +1127,15 @@ def cmd_gate(a):
             except subprocess.CalledProcessError:  # an object git cannot read: this end is unusable
                 continue
         n = left(best)
+        if n >= MIN_CODE_LINES:  # the run a Follow-up of the uncovered rest builds on: the nearest reviewed one
+            runs = {}           # on the chain back from its end (a skipped small fix may sit after it)
+            for e in read_ledger():
+                runs[e["tree"]] = live_run(e) or runs.get(e["tree"])
+            t = best
+            while t in parent and not runs.get(t):
+                t = parent[t]
+            if runs.get(t):
+                result["followup"] = runs[t]
         out({**result, "required": n >= MIN_CODE_LINES, "code_lines": n, "chain_end": best,
              "reason": note + (f"Covered: {n} uncovered code lines of {total}" if n < MIN_CODE_LINES
                                   else f"{n} changed code lines no Review covers")})
@@ -1097,12 +1206,16 @@ def main():
     p = sub.add_parser("check"); p.set_defaults(fn=cmd_check)
     p = sub.add_parser("review"); rs = p.add_subparsers(dest="target", required=True)
     d = rs.add_parser("diff", parents=[common]); d.add_argument("--base", default="HEAD")
-    d.add_argument("--auto", action="store_true"); d.set_defaults(fn=cmd_review)
+    d.add_argument("--auto", action="store_true")
+    d.add_argument("--followup", metavar="RUN_DIR", help="review only what changed since that run's snapshot")
+    d.add_argument("--fresh", action="store_true",
+                   help="with --auto, review the whole Diff even when its base already has a Review to follow up")
+    d.set_defaults(fn=cmd_review)
     pl = rs.add_parser("plan", parents=[common]); pl.add_argument("plan"); pl.set_defaults(fn=cmd_review)
     p = sub.add_parser("gate"); p.add_argument("--base"); p.add_argument("--head"); p.set_defaults(fn=cmd_gate)
     p = sub.add_parser("rebut"); p.add_argument("run"); p.add_argument("rebuttal"); p.set_defaults(fn=cmd_rebut)
     a = ap.parse_args()
-    for path in ("plan", "run", "rebuttal"):
+    for path in ("plan", "run", "rebuttal", "followup"):
         if getattr(a, path, None):
             setattr(a, path, os.path.abspath(getattr(a, path)))
     for sig in STOP_SIGNALS:

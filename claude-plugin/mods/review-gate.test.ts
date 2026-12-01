@@ -251,6 +251,17 @@ describe('what the gate verdict does', () => {
     expect(bare.kind === 'deny' && bare.reason).toContain('--base <PR base branch>')
   })
 
+  test('when the chain ends in a reviewed run, the message asks for a Follow-up of it instead of a whole-branch Review', () => {
+    const j = reviewVerdict(said({ required: true, code_lines: 30, base: 'origin/main', followup: '/repo/.git/second-opinion/r1' }))
+    expect(j.kind).toBe('deny')
+    if (j.kind === 'deny') {
+      expect(j.reason).toContain('review diff --auto --followup /repo/.git/second-opinion/r1 --intent')
+      expect(j.reason).not.toContain('--base origin/main')
+      expect(j.reason).toContain(REVIEW_HATCH)
+    }
+    expect(gateResult(JSON.stringify({ required: true, followup: '' }))?.followup).toBeUndefined()
+  })
+
   test('required: false passes', () => {
     expect(reviewVerdict(said({ required: false, code_lines: 3, reason: 'ok' }))).toEqual({ kind: 'pass' })
   })

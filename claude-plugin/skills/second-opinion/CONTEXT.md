@@ -29,6 +29,10 @@ _Avoid_: orchestrator, primary
 One Reviewer session over one Review Target, from the first prompt through at most one Rebuttal.
 _Avoid_: run, pass, check
 
+**Follow-up**:
+A Review of only what changed since an earlier Review's snapshot (usually the Author's fixes), told the earlier Findings and asked only for defects the change introduces or fixes that fail. It chains onto the earlier Review in the Ledger.
+_Avoid_: re-review, second pass
+
 **Review Target**:
 The thing reviewed, which is either a Diff or a Plan.
 _Avoid_: input, subject
@@ -88,7 +92,7 @@ A Diff is Covered when a chain of Ledger entries from its base accounts for all 
 _Avoid_: reviewed (for a whole PR), approved
 
 **PR Gate**:
-The check that stops a pull request from being opened while its Diff is not Covered.
+The check that stops a pull request from being opened while its Diff is not Covered. When the uncovered rest follows a reviewed run, it asks for a Follow-up of that run, not a whole-branch Review.
 _Avoid_: review guard, hook
 
 ## Relationships
@@ -97,6 +101,7 @@ _Avoid_: review guard, hook
 - Every **Finding** that is not a **Nit** ends as exactly one of **Confirmed**, **Disputed** or **Rejected**
 - A **Review** contains at most one **Rebuttal**, covering every Finding the **Author** rejected
 - A **Review** has exactly one **Reviewer**; a **Fallback** changes which one before any Finding exists, never after
+- A **Follow-up** reviews only the delta after one earlier **Review**; code outside that delta is never re-reviewed
 - A **Confirmed** `bug` or `risk` Finding on a **Diff** blocks the commit until it is fixed or given a **Waiver**; an **Advisory** or **Disputed** one never blocks
 
 ## Example dialogue
