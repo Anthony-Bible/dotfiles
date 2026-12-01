@@ -25,7 +25,9 @@ unavailable, exit 4 means skipped.
   Ledger (`<git-common-dir>/second-opinion/ledger.jsonl`, one line per `review diff` attempt, skips and
   unavailable included) must chain from the merge base to HEAD's tree, leaving fewer than 20 changed code
   lines. Per-commit Reviews (`--base HEAD`) add up, so a Review of each commit passes with no further one.
-  When refused, run one whole-branch `review diff --auto --base <PR base branch> --intent …`.
+  When refused and the gate's output (and the refusal) names a `followup` run, run a **Follow-up** of it
+  (`review diff --auto --followup <that run> --intent …`), never a fresh whole-branch Review. Only when it names
+  none, run one whole-branch `review diff --auto --base <PR base branch> --intent …`.
   `second-opinion.py gate [--base REF]` shows the verdict. Only the user may say to prefix `REVIEW_OK=1`.
   `git commit` is never gated. A commit, checkout or ref move earlier on the same `gh pr create` line is refused
   too (the gate would judge the old HEAD): run it in its own Bash call first. `--head` judges that branch, or HEAD
@@ -40,8 +42,17 @@ unavailable, exit 4 means skipped.
 
 ```
 scripts/second-opinion.py review diff [--auto] [--base REF] [--intent "<one line: what the change is for>"]
+scripts/second-opinion.py review diff --followup <run> [--auto] [--intent "..."]
 scripts/second-opinion.py review plan PLAN.md [--intent "..."]
 ```
+
+**Follow-up:** `--followup <run>` reviews only what changed since that run's snapshot (your fixes), tells the
+Reviewer the earlier Findings, and asks only for defects the change introduces or fixes that don't fix. It goes
+to the earlier run's Reviewer first, ahead of `SECOND_OPINION_REVIEWER` (Fallback behind it; `--reviewer` still
+forces one), and chains in the Ledger onto the earlier Review. It cannot take `--base`. Exit 2 means that run is
+not a Diff Review or its snapshot is gone. **`--auto` makes it a Follow-up by itself** when the Ledger has a
+reviewed run chained from this Diff's base (same uncommitted work reviewed again, or a PR-time `--base` after
+per-commit Reviews); the output's `followup_of` says so. `--fresh` turns that off for a deliberate full Review.
 
 **Pick:** a random order of the three Reviewers per Review by default. When the current one is unavailable,
 errors or uses up its half of the budget left, the script hands the Review to the next (the **Fallback**); the
@@ -77,10 +88,11 @@ in; for octo, `npm install --global octofriend` and set `SYNTHETIC_API_KEY`. Whe
 
 ## 2. Verify every Finding
 
-Nits have already been dropped (`nits_dropped` is the count). Each remaining Finding has a `severity`
+Nits have already been dropped (`nits_dropped` is the count); far-fetched cases count as nits now, so a
+far-fetched security case is dropped with only a count. Each remaining Finding has a `severity`
 (`bug`, `risk`, `test-gap`, `design`) and `blocking` (false only for test-gap and design). Gate on
-`blocking`, not on the severity name. The Reviewer is told to be
-adversarial, so expect more Findings than a friendly review would give, some of them weak. For each one,
+`blocking`, not on the severity name. The Reviewer is told to report a
+`bug` or `risk` only with a realistic trigger, but expect some weak Findings anyway. For each one,
 read the code it names, including callers, guards and tests, and decide whether it is real. A Finding is
 real when its failure scenario can actually happen in this code: for a `test-gap`, when no existing test
 would fail if that behaviour broke; for a `design` Finding, when the future edit it describes is plausible
@@ -112,8 +124,9 @@ Every Finding ends as exactly one of:
 - **Rejected**: you rejected it and the Reviewer conceded or didn't reply.
 
 For a Diff before a commit or PR:
-- **Confirmed** Findings with `blocking: true` block. Fix them and commit. Don't run a second Review of the fix unless the fix
-  is itself 20+ code lines. The user can grant a **Waiver** ("commit anyway"); record it in the commit
+- **Confirmed** Findings with `blocking: true` block. Fix them and commit. When the fix is 20+ code lines, run one
+  `review diff --auto --followup <run>` of it; never re-review the whole Diff. A Follow-up's own Confirmed
+  Findings are fixed the same way, and its fix gets a Follow-up only if it too is 20+ code lines. The user can grant a **Waiver** ("commit anyway"); record it in the commit
   body as `second-opinion waiver: <claim>`.
 - **Confirmed** Findings with `blocking: false` (`test-gap`, `design`) are **Advisory**: they never block. Fix a test-gap when the
   missing test is small and obvious; otherwise list it and offer to fix it after the commit.

@@ -243,6 +243,15 @@ class ReviewDiff(unittest.TestCase):
             self.assertIn(f'"{sev}"', prompt)
         self.assertNotIn("An empty list is the right answer", prompt)
 
+    def test_the_reviewer_is_held_to_realistic_triggers_and_may_find_nothing(self):
+        self.write("main.go", b"package main\n")
+        _, result = self.review()
+        prompt = self.prompt(result)
+        self.assertIn("realistic way to trigger it", prompt)
+        self.assertIn("an empty list is a valid answer", prompt)
+        self.assertNotIn("Assume there is at least one defect", prompt)
+        self.assertNotIn("follow-up Review", prompt)
+
 
 def run_script(repo, env, *args):
     proc = subprocess.run([sys.executable, SCRIPT, *args], cwd=repo, env=env, capture_output=True, text=True)
@@ -817,6 +826,137 @@ class Ledger(Repo):
         result = self.gate()
         self.assertEqual((result["required"], result["code_lines"]), (False, 0), result)
 
+    def first_review_then_fix(self, fix_lines, finding="the parser drops the last line"):
+        """A Review with one Finding over 30 lines, committed, then `fix_lines` more lines in another file."""
+        answer = os.path.join(self.tmp.name, "answer.jsonl")
+        with open(answer, "w") as f:
+            f.write(json.dumps({"payload_type": "run.terminal.completed", "payload": {"terminal": "completed", "text":
+                    json.dumps({"findings": [{"file": "new.go", "line": 3, "section": None, "severity": "bug",
+                                              "claim": finding, "evidence": "e", "failure_scenario": "f"}]})}}) + "\n")
+        self.write_code(30)
+        code, first = self.review("--auto", env=dict(self.env, FAKE_MUSE_ANSWER=answer))
+        self.assertEqual(code, 0, first)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "work")
+        with open(os.path.join(self.repo, "fix.go"), "w") as f:
+            f.write("".join(f"fix{n}\n" for n in range(fix_lines)))
+        return first
+
+    def test_a_follow_up_reviews_only_the_fix_and_is_told_the_earlier_findings(self):
+        first = self.first_review_then_fix(25)
+        code, result = self.review("--auto", "--followup", first["run"])
+        self.assertEqual((code, result["status"]), (0, "ok"), result)
+        self.assertEqual(result["files"], ["fix.go"])
+        self.assertEqual(result["code_lines"], 25)
+        self.assertEqual(result["followup_of"], first["run"])
+        self.assertEqual(result["base"], first["snapshot"])
+        with open(os.path.join(result["run"], "turn1.prompt.md")) as f:
+            prompt = f.read()
+        self.assertIn("follow-up Review", prompt)
+        self.assertIn("the parser drops the last line", prompt)
+        self.assertIn("+fix0", prompt)
+        self.assertNotIn("+v0", prompt)  # the reviewed code is not shown again as part of the Diff
+        entries = self.entries()
+        self.assertEqual(entries[-1]["base_tree"], entries[0]["tree"])  # it chains onto the earlier Review
+
+    def test_the_gate_names_the_run_to_follow_up_and_passes_after_the_follow_up(self):
+        first = self.first_review_then_fix(25)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "fix")
+        verdict = self.gate()
+        self.assertTrue(verdict["required"], verdict)
+        self.assertEqual(verdict["followup"], first["run"])
+        code, result = self.review("--auto", "--followup", verdict["followup"])
+        self.assertEqual(code, 0, result)
+        verdict = self.gate()
+        self.assertFalse(verdict["required"], verdict)
+        self.assertNotIn("followup", verdict)
+
+    def test_a_small_fix_skips_its_follow_up_and_still_chains(self):
+        first = self.first_review_then_fix(5)
+        code, result = self.review("--auto", "--followup", first["run"])
+        self.assertEqual((code, result["status"]), (4, "skipped"), result)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "fix")
+        self.assertFalse(self.gate()["required"])
+
+    def test_reviewing_the_same_work_again_under_auto_becomes_a_follow_up_unless_fresh(self):
+        self.write_code(30)
+        code, first = self.review("--auto")
+        self.assertEqual(code, 0, first)
+        with open(os.path.join(self.repo, "fix.go"), "w") as f:  # more uncommitted work on the same base
+            f.write("".join(f"fix{n}\n" for n in range(25)))
+        code, again = self.review("--auto")
+        self.assertEqual(code, 0, again)
+        self.assertEqual((again["followup_of"], again["files"], again["code_lines"]), (first["run"], ["fix.go"], 25))
+        with open(os.path.join(self.repo, "fix.go"), "a") as f:
+            f.write("".join(f"more{n}\n" for n in range(25)))
+        code, third = self.review("--auto")  # follows the newest Review on the chain, not the first
+        self.assertEqual((code, third["followup_of"], third["code_lines"]), (0, again["run"], 25), third)
+        code, fresh = self.review("--auto", "--fresh")
+        self.assertEqual(code, 0, fresh)
+        self.assertNotIn("followup_of", fresh)
+        self.assertEqual(fresh["code_lines"], 80)
+        code, plain = self.review()  # asked for by name, not --auto: the whole Diff
+        self.assertNotIn("followup_of", plain)
+
+    def test_a_pr_time_review_after_per_commit_reviews_only_sees_what_they_missed(self):
+        self.write_code(30)
+        self.assertEqual(self.review("--auto")[0], 0)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "work")
+        code, result = self.review("--auto", "--base", "main")
+        self.assertEqual((code, result["status"]), (4, "skipped"), result)
+
+    def test_a_pr_time_review_follows_the_newest_per_commit_review_past_untracked_scratch(self):
+        with open(os.path.join(self.repo, "scratch.go"), "w") as f:  # untracked, never committed
+            f.write("".join(f"s{n}\n" for n in range(40)))
+        for name in ("a.go", "b.go"):
+            with open(os.path.join(self.repo, name), "w") as f:
+                f.write("".join(f"{name}{n}\n" for n in range(30)))
+            self.git("add", name)
+            code, last = self.review("--auto")
+            self.assertEqual(code, 0, last)
+            self.git("commit", "-q", "-m", name)
+        code, result = self.review("--auto", "--base", "main")
+        self.assertEqual(code, 4, result)  # nothing since the last per-commit Review: not a.go or b.go again
+        self.assertEqual(result.get("followup_of"), last["run"], result)
+
+    def test_the_gate_names_the_reviewed_run_behind_a_skipped_small_fix(self):
+        first = self.first_review_then_fix(5)
+        self.assertEqual(self.review("--auto", "--followup", first["run"])[0], 4)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "small fix")
+        with open(os.path.join(self.repo, "fix2.go"), "w") as f:
+            f.write("".join(f"g{n}\n" for n in range(25)))
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "big fix")
+        verdict = self.gate()
+        self.assertTrue(verdict["required"], verdict)
+        self.assertEqual(verdict["followup"], first["run"])
+
+    def test_a_gate_with_nothing_reviewed_names_no_follow_up(self):
+        self.write_code(30)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "work")
+        verdict = self.gate()
+        self.assertTrue(verdict["required"])
+        self.assertNotIn("followup", verdict)
+
+    def test_a_follow_up_that_cannot_be_one_is_a_usage_error_with_no_entry(self):
+        first = self.first_review_then_fix(25)
+        before = len(self.entries())
+        with open(os.path.join(self.repo, "PLAN.md"), "w") as f:
+            f.write("# Plan\n")
+        _, plan = run_script(self.repo, self.env, "review", "plan", "PLAN.md")
+        for args in (("--followup", first["run"], "--base", "main"),
+                     ("--followup", os.path.join(self.tmp.name, "nowhere")),
+                     ("--followup", plan["run"])):
+            code, result = self.review(*args)
+            self.assertEqual((code, result["status"]), (2, "error"), (args, result))
+            self.assertIn("--followup", result["reason"])
+        self.assertEqual(len(self.entries()), before)
+
     def test_a_plan_review_writes_no_entry(self):
         with open(os.path.join(self.repo, "PLAN.md"), "w") as f:
             f.write("# Plan\n")
@@ -996,6 +1136,27 @@ class Pick(unittest.TestCase):
         code, result = self.review("--reviewer", "muse", SECOND_OPINION_REVIEWER="agy")
         self.assertEqual((code, result["reviewer"]), (0, "muse"), result)
         self.assertEqual(len(self.calls("agy")), 1)
+
+    def test_a_follow_up_goes_back_to_the_earlier_reviewer_unless_one_is_forced(self):
+        self.answer_with_one_bug()
+        _, first = self.review("--reviewer", "agy")
+        with open(os.path.join(self.repo, "fix.go"), "w") as f:
+            f.write("package main\n")
+        code, result = self.review("--followup", first["run"], SECOND_OPINION_REVIEWER="muse")
+        self.assertEqual((code, result["reviewer"]), (0, "agy"), result)
+        code, result = self.review("--followup", first["run"], "--reviewer", "octo")
+        self.assertEqual((code, result["reviewer"]), (0, "octo"), result)
+
+    def test_a_follow_up_whose_earlier_reviewer_is_down_falls_back(self):
+        self.answer_with_one_bug()
+        _, first = self.review("--reviewer", "agy")
+        with open(os.path.join(self.repo, "fix.go"), "w") as f:
+            f.write("package main\n")
+        os.remove(os.path.join(self.bin, "agy"))
+        code, result = self.review("--followup", first["run"])
+        self.assertEqual(code, 0, result)
+        self.assertIn(result["reviewer"], ("muse", "octo"))
+        self.assertEqual(result["fallback"][0]["reviewer"], "agy")
 
     def test_an_unknown_reviewer_name_is_a_usage_error(self):
         code, result = self.review(SECOND_OPINION_REVIEWER="gpt")
