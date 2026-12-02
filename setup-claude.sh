@@ -69,6 +69,23 @@ else
     print_warning "$PLUGIN_SKILLS_DIR not found, skipping Gemini skills setup"
 fi
 
+# Link second-opinion skill for Antigravity (agy), so edits and pulls apply without rerunning this script
+AGY_SECOND_OPINION_SRC="$PLUGIN_SKILLS_DIR/second-opinion"
+AGY_SKILLS_DIR="$HOME/.gemini/config/skills"
+AGY_SECOND_OPINION_DEST="$AGY_SKILLS_DIR/second-opinion"
+if [[ -d "$AGY_SECOND_OPINION_SRC" ]]; then
+    print_status "Linking second-opinion skill for Antigravity (agy)"
+    mkdir -p "$AGY_SKILLS_DIR"
+    if [[ -L "$AGY_SECOND_OPINION_DEST" && "$(readlink "$AGY_SECOND_OPINION_DEST")" == "$AGY_SECOND_OPINION_SRC" ]]; then
+        print_success "Antigravity second-opinion skill already linked"
+    elif [[ -e "$AGY_SECOND_OPINION_DEST" && ! -L "$AGY_SECOND_OPINION_DEST" ]]; then
+        print_warning "$AGY_SECOND_OPINION_DEST exists and is not a symlink; skipping Antigravity skill link"
+    else
+        ln -sfn "$AGY_SECOND_OPINION_SRC" "$AGY_SECOND_OPINION_DEST"
+        print_success "Antigravity second-opinion skill linked"
+    fi
+fi
+
 # Link Claude rules, so edits and pulls apply without rerunning this script
 link_claude_rules "$DOTFILESDIR/.claude/rules" "$HOME/.claude/rules"
 

@@ -1050,23 +1050,66 @@ else:
     answer = json.load(open(os.environ["FAKE_ANSWER"])) if os.environ.get("FAKE_ANSWER") else {"findings": []}
 print(json.dumps(answer))
 """
+FAKE_CLAUDE_PY = r"""#!/usr/bin/env python3
+import json, os, sys, time
+argv = sys.argv[1:]
+mode = os.environ.get("FAKE_CLAUDE_MODE", "ok")
+if argv[:1] == ["--version"]:
+    print("2.1.333 (Claude Code)"); sys.exit(1 if mode == "badversion" else 0)
+if argv[:2] == ["auth", "status"]:
+    if mode == "auth_nonjson":
+        print("unknown subcommand: auth"); sys.exit(1)
+    logged_in = mode != "loggedout"
+    print(json.dumps({"loggedIn": logged_in, "authMethod": "claude.ai" if logged_in else "none"}))
+    sys.exit(0 if logged_in else 1)
+stdin_text = sys.stdin.read()
+if os.environ.get("FAKE_CLAUDE_LOG"):
+    with open(os.environ["FAKE_CLAUDE_LOG"], "a") as f:
+        f.write(json.dumps({"argv": argv, "cwd": os.getcwd(), "pid": os.getpid(), "stdin": stdin_text,
+                            "harness_env": {k: os.environ[k] for k in
+                                            ("CLAUDECODE", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID",
+                                             "MUSE_SESSION_ID") if k in os.environ}}) + "\n")
+if os.environ.get("FAKE_CLAUDE_RAW"):
+    print(open(os.environ["FAKE_CLAUDE_RAW"]).read()); sys.exit(int(os.environ.get("FAKE_CLAUDE_EXIT", "0")))
+if mode == "hang":
+    time.sleep(60)
+if mode == "fail":
+    print(json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True,
+                      "result": "claude boom"}))
+    sys.exit(1)
+schema = json.loads(argv[argv.index("--json-schema") + 1])
+if "responses" in schema["properties"]:
+    answer = {"responses": [{"finding_id": 1, "stance": "defend", "argument": "claude defends"}]}
+else:
+    answer = json.load(open(os.environ["FAKE_ANSWER"])) if os.environ.get("FAKE_ANSWER") else {"findings": []}
+sid = (argv[argv.index("--resume") + 1] if "--resume" in argv else
+       argv[argv.index("--session-id") + 1] if "--session-id" in argv else "claude-sid-123")
+record = {"type": "result", "subtype": "success", "is_error": False, "session_id": sid,
+          "result": json.dumps(answer), "structured_output": answer}
+if os.environ.get("FAKE_CLAUDE_NO_STRUCTURED"):
+    del record["structured_output"]
+print(json.dumps(record), flush=True)
+"""
 
 
 class Pick(unittest.TestCase):
-    """Which Reviewer reviews: a coin flip with a Fallback, or a forced one without."""
+    """Which Reviewer reviews: a random pick (excluding the Author) with a Fallback, or a forced one without."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.repo = os.path.join(self.tmp.name, "repo")
         self.bin = os.path.join(self.tmp.name, "bin")
         os.makedirs(self.bin)
-        for name, body in (("agy", FAKE_AGY_PY), ("muse", FAKE_MUSE_PY), ("octofriend", FAKE_OCTO_PY)):
+        for name, body in (("agy", FAKE_AGY_PY), ("muse", FAKE_MUSE_PY), ("octofriend", FAKE_OCTO_PY),
+                           ("claude", FAKE_CLAUDE_PY)):
             path = os.path.join(self.bin, name)
             with open(path, "w") as f:
                 f.write(body)
             os.chmod(path, 0o755)
-        # PATH holds only the fakes and the system tools: a real agy or muse is never reached
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("SECOND_OPINION_", "FAKE_"))}
+        # PATH holds only the fakes and the system tools; strip harness env vars so tests do not inherit the caller
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("SECOND_OPINION_", "FAKE_", "ANTIGRAVITY_", "MUSE_"))
+                    and k not in ("CLAUDECODE", "ANTHROPIC_API_KEY")}
         self.env.update(PATH=os.pathsep.join([self.bin, os.path.dirname(sys.executable), "/usr/bin", "/bin"]),
                         HOME=self.tmp.name, META_API_KEY="fake", SYNTHETIC_API_KEY="fake",
                         GIT_CONFIG_GLOBAL=os.devnull,
@@ -1074,7 +1117,8 @@ class Pick(unittest.TestCase):
                         GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t",
                         FAKE_AGY_LOG=os.path.join(self.tmp.name, "agy.log"),
                         FAKE_MUSE_LOG=os.path.join(self.tmp.name, "muse.log"),
-                        FAKE_OCTO_LOG=os.path.join(self.tmp.name, "octo.log"))
+                        FAKE_OCTO_LOG=os.path.join(self.tmp.name, "octo.log"),
+                        FAKE_CLAUDE_LOG=os.path.join(self.tmp.name, "claude.log"))
         os.makedirs(self.repo)
         subprocess.run(["git", "init", "-q"], cwd=self.repo, env=self.env, check=True)
         subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "init"], cwd=self.repo, env=self.env, check=True)
@@ -1155,7 +1199,7 @@ class Pick(unittest.TestCase):
         os.remove(os.path.join(self.bin, "agy"))
         code, result = self.review("--followup", first["run"])
         self.assertEqual(code, 0, result)
-        self.assertIn(result["reviewer"], ("muse", "octo"))
+        self.assertIn(result["reviewer"], ("muse", "octo", "claude"))
         self.assertEqual(result["fallback"][0]["reviewer"], "agy")
 
     def test_an_unknown_reviewer_name_is_a_usage_error(self):
@@ -1177,9 +1221,9 @@ class Pick(unittest.TestCase):
         self.assertEqual((code, result["status"]), (3, "unavailable"), result)
         self.assertEqual(self.calls("muse"), [])
 
-    def until_broken_goes_first(self, broken, tries=40, args=(), **env):
+    def until_broken_goes_first(self, broken, tries=60, args=(), **env):
         """Random Reviews until one tried the broken Reviewer first; every one must still succeed with another."""
-        for _ in range(tries):  # first 1 time in 3, so never in 40 shuffles is about 1 in 10 million
+        for _ in range(tries):  # first 1 time in 4, so never in 60 shuffles is about 1 in 30 million
             code, result = self.review(*args, **env)
             self.assertEqual((code, result["status"]), (0, "ok"), (env, result))
             self.assertNotEqual(result["reviewer"], broken, result)
@@ -1197,7 +1241,7 @@ class Pick(unittest.TestCase):
         return self.env["PATH"].replace(self.bin, path)
 
     def test_property_a_random_pick_always_reaches_the_reviewer_that_works(self):
-        result = self.until_broken_goes_first("agy", PATH=self.only("muse", "octofriend"))
+        result = self.until_broken_goes_first("agy", PATH=self.only("muse", "octofriend", "claude"))
         self.assertIn("not on PATH", result["fallback"][0]["error"])
         self.until_broken_goes_first("agy", FAKE_AGY_MODE="fail")
         result = self.until_broken_goes_first("agy", FAKE_AGY_MODE="login")
@@ -1236,8 +1280,8 @@ class Pick(unittest.TestCase):
         self.assertEqual(len(result["findings"]), 1)
 
     def test_random_picks_use_every_reviewer(self):
-        seen = {self.review()[1]["reviewer"] for _ in range(40)}  # one never picked: about 1 in 30 million
-        self.assertEqual(seen, {"muse", "agy", "octo"})
+        seen = {self.review()[1]["reviewer"] for _ in range(80)}  # one never picked: about 1 in 2 billion
+        self.assertEqual(seen, {"muse", "agy", "octo", "claude"})
 
     def test_a_hung_first_pick_leaves_the_fallback_the_rest_of_the_budget(self):
         result = self.until_broken_goes_first("agy", args=("--timeout", "12"), FAKE_AGY_MODE="hang")
@@ -1291,6 +1335,7 @@ class Pick(unittest.TestCase):
     def test_a_lone_reviewer_gets_the_whole_budget(self):
         os.remove(os.path.join(self.bin, "muse"))
         os.remove(os.path.join(self.bin, "octofriend"))
+        os.remove(os.path.join(self.bin, "claude"))
         code, result = self.review("--timeout", "12", FAKE_AGY_MODE="hang")
         self.assertEqual((code, result["status"]), (3, "unavailable"), result)
         seconds = int(re.search(r"timeout after (\d+)s", result["reason"]).group(1))
@@ -1299,6 +1344,7 @@ class Pick(unittest.TestCase):
     def test_check_rejects_a_reviewer_whose_version_fails(self):
         os.remove(os.path.join(self.bin, "muse"))
         os.remove(os.path.join(self.bin, "octofriend"))
+        os.remove(os.path.join(self.bin, "claude"))
         code, result = self.run_cmd("check", FAKE_AGY_MODE="badversion")
         self.assertEqual((code, result["status"]), (3, "unavailable"), result)
 
@@ -1354,6 +1400,7 @@ class Pick(unittest.TestCase):
         os.chmod(os.path.join(fake, "muse"), 0o755)
         shutil.copy(os.path.join(self.bin, "agy"), fake)
         shutil.copy(os.path.join(self.bin, "octofriend"), fake)
+        shutil.copy(os.path.join(self.bin, "claude"), fake)
         result = self.until_broken_goes_first("muse", PATH=self.env["PATH"].replace(self.bin, fake))
         self.assertIn("no final answer", result["fallback"][0]["error"])
 
@@ -1395,10 +1442,11 @@ class Pick(unittest.TestCase):
             self.assertEqual([json.loads(line)["status"] for line in f], ["unavailable", "unavailable"])
 
     def test_all_down_is_unavailable_with_every_reason(self):
-        code, result = self.review(FAKE_AGY_MODE="fail", FAKE_MUSE_MODE="fail", FAKE_OCTO_MODE="fail")
+        code, result = self.review(FAKE_AGY_MODE="fail", FAKE_MUSE_MODE="fail", FAKE_OCTO_MODE="fail",
+                                   FAKE_CLAUDE_MODE="fail")
         self.assertEqual((code, result["status"]), (3, "unavailable"), result)
-        self.assertEqual(sorted(f["reviewer"] for f in result["fallback"]), ["agy", "muse", "octo"])
-        for name in ("agy", "muse", "octo"):
+        self.assertEqual(sorted(f["reviewer"] for f in result["fallback"]), ["agy", "claude", "muse", "octo"])
+        for name in ("agy", "claude", "muse", "octo"):
             self.assertIn(name, result["reason"])
 
     def rebuttal_file(self):
@@ -1441,7 +1489,7 @@ class Pick(unittest.TestCase):
         self.assertIn("truncated", prompt)
 
     def test_check_is_ok_while_any_reviewer_can_run(self):
-        names = {"muse": "muse", "agy": "agy", "octo": "octofriend"}
+        names = {"muse": "muse", "agy": "agy", "octo": "octofriend", "claude": "claude"}
         for alone, binary in names.items():
             code, result = self.run_cmd("check", PATH=self.only(binary))
             self.assertEqual(code, 0, result)
@@ -1635,8 +1683,9 @@ class Pick(unittest.TestCase):
         self.assertIn("cannot see the repository", prompt)
 
     def test_each_fallback_gets_half_of_what_is_left(self):
-        for _ in range(30):  # muse last: 1 shuffle in 3
-            code, result = self.review("--timeout", "12", FAKE_AGY_MODE="hang", FAKE_OCTO_MODE="hang")
+        for _ in range(30):  # muse last: 1 shuffle in 3 (claude excluded as Author)
+            code, result = self.review("--timeout", "12", "--author", "claude",
+                                       FAKE_AGY_MODE="hang", FAKE_OCTO_MODE="hang")
             self.assertEqual((code, result["reviewer"]), (0, "muse"), result)
             if len(result.get("fallback", [])) == 2:
                 first, second = (int(re.search(r"timeout after (\d+)s", f["error"]).group(1))
@@ -1644,6 +1693,193 @@ class Pick(unittest.TestCase):
                 self.assertEqual((first, second), (6, 3), result)  # half of 12, then half of the 6 left
                 return
         self.fail("muse never went last")
+
+    def test_a_forced_claude_review_runs_sandboxed_in_safe_mode_over_the_snapshot(self):
+        self.answer_with_one_bug()
+        code, result = self.review("--reviewer", "claude", CLAUDECODE="1", ANTIGRAVITY_AGENT="1")
+        self.assertEqual((code, result["status"], result["reviewer"]), (0, "ok", "claude"), result)
+        self.assertEqual([f["claim"] for f in result["findings"]], ["c"])
+        self.assertEqual(self.calls("muse") + self.calls("agy") + self.calls("octo"), [])
+        [call] = self.calls("claude")
+        for flag in ("-p", "--safe-mode", "--no-chrome", "--strict-mcp-config", "--disable-slash-commands"):
+            self.assertIn(flag, call["argv"])
+        self.assertEqual(self.flag(call["argv"], "--setting-sources"), "")
+        self.assertEqual(self.flag(call["argv"], "--model"), "opus")
+        self.assertEqual(self.flag(call["argv"], "--tools"), "Read,Grep,Glob,Bash")
+        self.assertEqual(self.flag(call["argv"], "--permission-mode"), "dontAsk")
+        self.assertEqual(self.flag(call["argv"], "--permission-prompts"), "none")
+        self.assertNotIn("--dangerously-skip-permissions", call["argv"])
+        settings = json.loads(self.flag(call["argv"], "--settings"))
+        self.assertIs(settings["sandbox"]["enabled"], True)
+        self.assertIs(settings["sandbox"]["autoAllowBashIfSandboxed"], True)
+        self.assertIs(settings["sandbox"]["allowUnsandboxedCommands"], False)
+        git_common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                    cwd=self.repo, env=self.env, capture_output=True, text=True, check=True).stdout.strip()
+        self.assertIn(git_common, settings["sandbox"]["filesystem"]["denyWrite"])
+        for denied in ("Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch", "Agent"):
+            self.assertIn(denied, settings["permissions"]["deny"])
+        self.assertEqual(call["harness_env"], {}, "harness markers must be stripped from the Reviewer env")
+        self.assertIn("plain, neutral technical English", call["stdin"])
+        self.assertIn("+package main", call["stdin"])
+        self.assertNotEqual(os.path.realpath(call["cwd"]), os.path.realpath(self.repo))
+        self.assertFalse(os.path.realpath(call["cwd"]).startswith(os.path.realpath(git_common)),
+                         "claude.worktree must sit outside git-common-dir so denyWrite leaves tests writable")
+        self.assertFalse(os.path.exists(call["cwd"]), "the snapshot worktree is removed after the turn")
+        self.assertFalse(os.path.exists(os.path.dirname(call["cwd"])), "the temp parent dir is removed too")
+        meta = self.run_json(result)
+        self.assertEqual(meta["claude_session_id"], meta["session_id"])
+        self.assertTrue(meta["claude_worktree"].endswith("claude.worktree"))
+
+    def test_effort_maps_to_claudes_effort_flag(self):
+        levels = {"minimal": "low", "low": "low", "medium": "medium", "high": "high",
+                  "xhigh": "xhigh", "max": "max", "ultra": "max"}
+        for effort, expected in levels.items():
+            code, result = self.review("--reviewer", "claude", "--effort", effort)
+            self.assertEqual(code, 0, result)
+            self.assertEqual(self.flag(self.calls("claude")[-1]["argv"], "--effort"), expected)
+
+    def test_a_large_prompt_reaches_claude_on_stdin_without_argv_truncation(self):
+        with open(os.path.join(self.repo, "big.go"), "w") as f:
+            f.write("".join(f"var v{n} = \"{'x' * 60}\"\n" for n in range(1900)))  # ~138k: >120k argv cap, <150k PROMPT_CAP
+        code, result = self.review("--reviewer", "claude")
+        self.assertEqual((code, result["status"]), (0, "ok"), result)
+        [call] = self.calls("claude")
+        self.assertGreater(len(call["stdin"].encode()), 120_000)
+        self.assertIn("var v1899", call["stdin"])
+        self.assertNotIn("truncated", call["stdin"])
+
+    def test_the_rebuttal_resumes_the_claude_session_in_the_same_workspace(self):
+        self.answer_with_one_bug()
+        _, result = self.review("--reviewer", "claude")
+        code, reply = self.run_cmd("rebut", result["run"], self.rebuttal_file(), SECOND_OPINION_REVIEWER="muse")
+        self.assertEqual((code, reply["reviewer"]), (0, "claude"), reply)
+        self.assertEqual(reply["responses"][0]["stance"], "defend")
+        first, second = self.calls("claude")
+        self.assertEqual(self.flag(second["argv"], "--resume"), self.run_json(result)["claude_session_id"])
+        self.assertNotIn("--session-id", second["argv"])
+        self.assertEqual(first["cwd"], second["cwd"])
+        self.assertIn("the guard is two lines up", second["stdin"])
+        self.assertEqual(self.calls("muse") + self.calls("agy") + self.calls("octo"), [])
+
+    def test_a_claude_run_without_a_session_cannot_be_rebutted(self):
+        self.answer_with_one_bug()
+        _, result = self.review("--reviewer", "claude")
+        meta = self.run_json(result)
+        del meta["claude_session_id"]
+        with open(os.path.join(result["run"], "run.json"), "w") as f:
+            json.dump(meta, f)
+        code, reply = self.run_cmd("rebut", result["run"], self.rebuttal_file())
+        self.assertEqual((code, reply["status"]), (3, "unavailable"), reply)
+        self.assertIn("no session", reply["reason"])
+
+    def test_a_claude_answer_only_in_result_text_is_parsed(self):
+        self.answer_with_one_bug()
+        code, result = self.review("--reviewer", "claude", FAKE_CLAUDE_NO_STRUCTURED="1")
+        self.assertEqual((code, result["status"]), (0, "ok"), result)
+        self.assertEqual([f["claim"] for f in result["findings"]], ["c"])
+
+    def test_property_a_broken_claude_falls_back_and_leaves_no_session_trace(self):
+        result = self.until_broken_goes_first("claude", FAKE_CLAUDE_MODE="fail")
+        self.assertIn("claude boom", result["fallback"][0]["error"])
+        raw = os.path.join(self.tmp.name, "bad-claude.json")
+        with open(raw, "w") as f:
+            json.dump({"type": "result", "subtype": "success", "is_error": False, "session_id": "stale-sid",
+                       "result": "x", "structured_output": {"findings": None}}, f)
+        result = self.until_broken_goes_first("claude", FAKE_CLAUDE_RAW=raw, FAKE_CLAUDE_EXIT="1")
+        self.assertIn("not a list of objects", result["fallback"][0]["error"])
+        self.assertNotIn("claude_session_id", self.run_json(result))
+        self.assertNotIn("warnings", self.run_json(result))
+
+    def test_property_author_exclusion_never_picks_the_authors_own_family(self):
+        all_reviewers = {"muse", "agy", "octo", "claude"}
+        for author in sorted(all_reviewers):
+            with self.subTest(via="flag", author=author):
+                seen = set()
+                for _ in range(30):  # 3 choices: missing one in 30 is ~5 in a million
+                    code, result = self.review("--author", author)
+                    self.assertEqual((code, result["status"], result["author"]), (0, "ok", author), result)
+                    self.assertNotEqual(result["reviewer"], author)
+                    seen.add(result["reviewer"])
+                self.assertEqual(seen, all_reviewers - {author})
+            with self.subTest(via="env", author=author):
+                for _ in range(6):
+                    code, result = self.review(SECOND_OPINION_AUTHOR=author)
+                    self.assertEqual((code, result["author"]), (0, author), result)
+                    self.assertNotEqual(result["reviewer"], author)
+        harness_envs = [
+            ({"CLAUDECODE": "1"}, "claude"),
+            ({"ANTIGRAVITY_AGENT": "1"}, "agy"),
+            ({"ANTIGRAVITY_CONVERSATION_ID": "conv-abc"}, "agy"),
+            ({"MUSE_SESSION_ID": "muse-123"}, "muse"),
+        ]
+        for extra_env, expected_author in harness_envs:
+            with self.subTest(via="harness", env=extra_env):
+                for _ in range(6):
+                    code, result = self.review(**extra_env)
+                    self.assertEqual((code, result["author"]), (0, expected_author), result)
+                    self.assertNotEqual(result["reviewer"], expected_author)
+        # --author none overrides both SECOND_OPINION_AUTHOR and harness env vars
+        seen = {self.review("--author", "none", CLAUDECODE="1", SECOND_OPINION_AUTHOR="agy")[1]["reviewer"]
+                for _ in range(45)}
+        self.assertEqual(seen, all_reviewers)
+        # nested harness env vars exclude EVERY detected family so neither can review its own work
+        seen = set()
+        for _ in range(20):
+            code, result = self.review(CLAUDECODE="1", ANTIGRAVITY_AGENT="1")
+            self.assertEqual((code, result["author"]), (0, "claude,agy"), result)
+            self.assertNotIn(result["reviewer"], ("claude", "agy"))
+            seen.add(result["reviewer"])
+        self.assertEqual(seen, {"muse", "octo"})
+        # unknown Author name is a usage error
+        code, result = self.review(SECOND_OPINION_AUTHOR="gpt")
+        self.assertEqual((code, result["status"]), (2, "error"), result)
+
+    def test_forcing_the_authors_own_family_still_runs_but_warns(self):
+        code, result = self.review(SECOND_OPINION_REVIEWER="claude", CLAUDECODE="1")
+        self.assertEqual((code, result["status"], result["reviewer"]), (0, "ok", "claude"), result)
+        self.assertTrue(any("matches the Author's own family" in w for w in result.get("warnings", [])), result)
+        code, result = self.review("--reviewer", "agy", "--author", "agy")
+        self.assertEqual((code, result["status"], result["reviewer"]), (0, "ok", "agy"), result)
+        self.assertTrue(any("matches the Author's own family" in w for w in result.get("warnings", [])), result)
+
+    def test_a_hung_claude_times_out_and_falls_back_and_non_json_reaches_reason(self):
+        result = self.until_broken_goes_first("claude", args=("--timeout", "10"), FAKE_CLAUDE_MODE="hang")
+        self.assertIn("timeout after", result["fallback"][0]["error"])
+        raw = os.path.join(self.tmp.name, "nonjson.txt")
+        with open(raw, "w") as f:
+            f.write("not json at all\n")
+        code, res = self.review("--reviewer", "claude", FAKE_CLAUDE_RAW=raw, FAKE_CLAUDE_EXIT="1")
+        self.assertEqual((code, res["status"]), (3, "unavailable"), res)
+        self.assertIn("not json at all", res["reason"])
+
+    def test_a_follow_up_never_reuses_a_prior_reviewer_matching_the_author(self):
+        self.answer_with_one_bug()
+        _, first = self.review("--reviewer", "claude", "--author", "agy")
+        with open(os.path.join(self.repo, "fix.go"), "w") as f:
+            f.write("package main\n")
+        for _ in range(10):
+            code, result = self.review("--followup", first["run"], "--author", "claude")
+            self.assertEqual(code, 0, result)
+            self.assertNotEqual(result["reviewer"], "claude")
+
+    def test_check_reports_claude_auth_and_author_exclusion(self):
+        code, result = self.run_cmd("check", PATH=self.only("claude"), FAKE_CLAUDE_MODE="badversion")
+        self.assertEqual((code, result["status"]), (3, "unavailable"), result)
+        code, result = self.run_cmd("check", PATH=self.only("claude"), FAKE_CLAUDE_MODE="auth_nonjson")
+        self.assertEqual((code, result["status"]), (0, "ok"), result)
+        self.assertIn("only checked when it reviews", result["reviewers"]["claude"].get("note", ""))
+        code, result = self.run_cmd("check", PATH=self.only("claude"), FAKE_CLAUDE_MODE="loggedout")
+        self.assertEqual((code, result["status"]), (3, "unavailable"), result)
+        self.assertIn("claude auth login", result["reason"])
+        code, result = self.run_cmd("check", PATH=self.only("claude"), FAKE_CLAUDE_MODE="loggedout",
+                                    ANTHROPIC_API_KEY="sk-fake")
+        self.assertEqual((code, result["status"]), (0, "ok"), result)
+        # when the only working Reviewer is the Author, check reports unavailable
+        code, result = self.run_cmd("check", PATH=self.only("claude"), CLAUDECODE="1")
+        self.assertEqual((code, result["status"], result["author"]), (3, "unavailable", "claude"), result)
+        self.assertIn("excluded as the Author", result["reason"])
+        code, result = self.run_cmd("check", "--author", "none", PATH=self.only("claude"), CLAUDECODE="1")
+        self.assertEqual((code, result["status"]), (0, "ok"), result)
 
 if __name__ == "__main__":
     unittest.main()
