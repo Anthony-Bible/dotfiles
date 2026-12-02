@@ -1,6 +1,6 @@
 # second-opinion
 
-A second model family independently reviews Claude's work, and Claude reconciles what it finds, so the
+A second model family independently reviews the Author's work, and the Author reconciles what it finds, so the
 user never sees an unverified or unanswered claim.
 
 ## Language
@@ -8,11 +8,11 @@ user never sees an unverified or unanswered claim.
 ### Roles
 
 **Reviewer**:
-The second-opinion model that inspects a Review Target and never changes it: Muse Code (Meta), Gemini through agy (Google) or GLM on Synthetic through octo (octofriend), never a Claude model.
+The second-opinion model that inspects a Review Target and never changes it: Muse Code (Meta), Gemini through agy (Google), GLM on Synthetic through octo (octofriend) or Claude Opus through claude (Anthropic) — never the Author's own model family.
 _Avoid_: second model, checker, auditor
 
 **Pick**:
-The choice of Reviewer for one Review: a random order of all three unless the user forces one. The Rebuttal always goes to the Reviewer that made the Review.
+The choice of Reviewer for one Review: a random order of the Reviewers outside the Author's own family unless the user forces one. The Rebuttal always goes to the Reviewer that made the Review.
 _Avoid_: rotation, selection
 
 **Fallback**:
@@ -20,7 +20,7 @@ Handing a randomly picked Review to the next Reviewer in the Pick's order when t
 _Avoid_: retry, failover
 
 **Author**:
-The Claude Code session whose work is under review and which reconciles every Finding.
+The coding agent session (Claude Code, agy, Muse Code, etc.) whose work is under review and which reconciles every Finding.
 _Avoid_: orchestrator, primary
 
 ### The review

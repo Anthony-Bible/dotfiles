@@ -4,12 +4,14 @@
 # dependencies = []
 # ///
 """The non-judgement half of a Review: run the Reviewer (Muse Code through `muse exec`, Gemini through
-`agy --print`, or GLM on Synthetic through `octofriend prompt`) over a snapshot of the Review Target and record what it said. The Author (the Claude Code session using the second-opinion skill) verifies
-every Finding, writes the Rebuttal and decides; this script only snapshots, runs, parses and records.
+`agy --print`, GLM on Synthetic through `octofriend prompt`, or Claude Opus through `claude -p`) over a snapshot
+of the Review Target and record what it said. The Author (the coding agent session using the second-opinion skill)
+verifies every Finding, writes the Rebuttal and decides; this script only snapshots, runs, parses and records.
 
 Usage (from inside the repo):
-  second-opinion.py check                                    each Reviewer on PATH (and muse's credentials), git
-                                                             repo with a commit; ok when at least one can review
+  second-opinion.py check [--author AUTHOR]                  each Reviewer on PATH (and credentials where visible),
+                                                             git repo with a commit; ok when at least one eligible
+                                                             Reviewer (not the Author) can review
   second-opinion.py review diff [--base REF] [--auto]        Findings on the working tree (uncommitted + untracked)
                                                              relative to REF (default HEAD); --auto applies the
                                                              pre-commit threshold and skips small or non-code Diffs
@@ -26,13 +28,16 @@ Usage (from inside the repo):
                                                              writes. followup names the run a Follow-up builds on
   second-opinion.py rebut RUN_DIR REBUTTAL.json             the one Rebuttal turn, in the same Reviewer session;
                                                              REBUTTAL.json = [{"finding_id": 1, "argument": "..."}]
-  common: [--effort high] [--timeout 1200] [--intent TEXT] [--reviewer random|muse|agy|octo]
+  common: [--effort high] [--timeout 1200] [--intent TEXT] [--reviewer random|muse|agy|octo|claude]
+          [--author none|muse|agy|octo|claude]
 
-Pick: --reviewer, else $SECOND_OPINION_REVIEWER, else random. A random Pick shuffles the three Reviewers per
-Review and tries them in that order (the Fallback): each try but the last gets at most half of the budget left,
-and the next one takes over when it is unavailable, errors or runs out. A forced Reviewer gets the whole budget
-and has no Fallback. `rebut` always goes back to the Reviewer recorded in run.json (muse for runs from before
-agy existed).
+Author & Pick: --author, else $SECOND_OPINION_AUTHOR, else auto-detected from the calling harness's environment
+(CLAUDECODE -> claude; ANTIGRAVITY_AGENT / ANTIGRAVITY_CONVERSATION_ID -> agy; MUSE_SESSION_ID -> muse); `none`
+disables exclusion. --reviewer, else $SECOND_OPINION_REVIEWER, else random. A random Pick excludes the Author's
+own family, shuffles the rest per Review and tries them in that order (the Fallback): each try but the last gets
+at most half of the budget left, and the next one takes over when it is unavailable, errors or runs out. A forced
+Reviewer gets the whole budget and has no Fallback. `rebut` always goes back to the Reviewer recorded in run.json
+(muse for runs from before agy existed).
 
 Every command prints one JSON object on stdout. Exit status: 0 = done; 2 = bad arguments or Rebuttal file (fix
 and re-run); 3 = Reviewer unavailable (missing, not signed in, error, timeout or an internal error, for
@@ -57,6 +62,14 @@ Its prompt carries the Diff and the full new version of each changed code file (
 one argv string, the Diff with 25 lines of context); a Plan Review sends the Plan alone. --effort becomes its
 reasoning_effort: low, or high from medium up (GLM-5.3 takes no medium, and octo cannot ask for max). It keeps no session, so its Rebuttal turn repeats turn 1's request and answer. It reads its config only from $HOME,
 so it runs with a private HOME in the run directory whose config names GLM-5.3 on Synthetic ($SYNTHETIC_API_KEY).
+claude (`claude -p`) runs in `--safe-mode` with `--setting-sources ""` (no user/project/local settings.json,
+CLAUDE.md, plugins, hooks, skills or MCPs, while keeping OAuth auth) with `--tools Read,Grep,Glob,Bash`,
+`--permission-mode dontAsk`, `--permission-prompts none`, and an OS sandbox (`sandbox.enabled`,
+`allowUnsandboxedCommands: false`, `denyWrite: [<git-common-dir>]`) that blocks writes to $HOME, the real
+checkout, `.git/` metadata and outbound network while keeping read-only git and in-tree test runs working. Its
+snapshot worktree lives under the system temp directory (outside `<git-common-dir>` so `denyWrite` leaves the
+disposable tree writable for tests), its prompt arrives on stdin (no argv cap), and Turn 2 recreates the same
+worktree path so `--resume` continues the session.
 
 Ledger: every `review diff` attempt (reviewed, skipped or unavailable) appends one JSON line to
 <git-common-dir>/second-opinion/ledger.jsonl: {tree, base_tree, base, status, code_lines, run, at}. A failed
@@ -84,10 +97,11 @@ SEVERITIES = ("bug", "risk", "test-gap", "design", "nit")
 ADVISORY = {"test-gap", "design"}  # never block; a nit never reaches the Author; anything else (bug, risk, or a
                                    # severity outside the schema) blocks, so a surprise label fails closed
 MUSE_FLAGS = ["--json", "--disable-write", "--disable-web-tools", "--no-foreign-personal-context"]
-REVIEWERS = ("muse", "agy", "octo")
-BINARIES = {"muse": "muse", "agy": "agy", "octo": "octofriend"}
-VERSION_ARGS = {"muse": ["--version"], "agy": ["--version"], "octo": ["version"]}
-AGY_MODEL = "gemini-4-neon"  # a Gemini model only: agy also serves Claude models, which would defeat the point
+REVIEWERS = ("muse", "agy", "octo", "claude")
+BINARIES = {"muse": "muse", "agy": "agy", "octo": "octofriend", "claude": "claude"}
+VERSION_ARGS = {"muse": ["--version"], "agy": ["--version"], "octo": ["version"], "claude": ["--version"]}
+FIXED_WORKTREE = {"agy", "claude"}  # session history is keyed by cwd, so turn 2 recreates the same path
+AGY_MODEL = "gemini-4-neon"  # a Gemini model only: agy also serves Claude models, which would confuse family picks
 AGY_TIER = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh",
             "ultra": "xhigh"}  # --effort becomes the model's tier suffix
 # --sandbox covers the shell only: agy's own file tools still write outside the workspace (into any git checkout)
@@ -113,6 +127,18 @@ OCTO_REASONING = {"minimal": "low", "low": "low", "medium": "high", "high": "hig
 OCTO_WIDE_CONTEXT = 25  # context lines around each change when the full files do not fit
 OCTO_SYSTEM = ("Reply with exactly one JSON object and nothing else: no Markdown fence, no text before or after it. "
                "It must match this JSON Schema:\n")
+# claude is Claude Code's `-p` print mode, running Opus in --safe-mode (drops user CLAUDE.md, plugins, hooks, skills
+# and MCPs while keeping OAuth auth) with Read/Grep/Glob and OS-sandboxed Bash (denyWrite on git-common-dir stops
+# git tag/branch/commit from touching the real repo's metadata while git log/diff/blame and tests still work).
+CLAUDE_MODEL = "opus"
+CLAUDE_EFFORT = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh",
+                 "max": "max", "ultra": "max"}
+CLAUDE_TOOLS = "Read,Grep,Glob,Bash"
+CLAUDE_DENY = ["Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch", "Agent"]
+CLAUDE_FLAGS = ["-p", "--safe-mode", "--setting-sources", "", "--no-chrome", "--strict-mcp-config",
+                "--disable-slash-commands", "--tools", CLAUDE_TOOLS, "--permission-mode", "dontAsk",
+                "--permission-prompts", "none", "--output-format", "json"]
+HARNESS_ENV = {"CLAUDECODE", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "MUSE_SESSION_ID"}
 
 FINDING = {"type": "object", "additionalProperties": False,
            "required": ["file", "line", "section", "severity", "claim", "evidence", "failure_scenario"],
@@ -206,8 +232,41 @@ def repo_problems():
     return []
 
 
+def detect_authors():
+    """Which Reviewer families appear in the calling harness's environment (all of them, so nested harnesses never
+    silently disable exclusion and let either family review its own work)."""
+    found = []
+    if os.environ.get("CLAUDECODE"):
+        found.append("claude")
+    if os.environ.get("ANTIGRAVITY_AGENT") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID"):
+        found.append("agy")
+    if os.environ.get("MUSE_SESSION_ID"):
+        found.append("muse")
+    return tuple(found)
+
+
+def resolve_authors(a=None):
+    """Tuple of Author families to exclude from random Picks (empty when none). --author beats
+    $SECOND_OPINION_AUTHOR, which beats harness env auto-detection; `none` disables exclusion. Exits 2 on unknown."""
+    choice = (getattr(a, "author", None) if a is not None else None) or os.environ.get("SECOND_OPINION_AUTHOR")
+    if not choice:
+        return detect_authors()
+    if choice == "none":
+        return ()
+    if choice not in REVIEWERS:
+        out({"status": "error", "reason": f"unknown Author {choice!r}: use none, " + ", ".join(REVIEWERS)},
+            EXIT_USAGE)
+    return (choice,)
+
+
+def author_label(authors):
+    """Compact string representation of resolved Authors for JSON output and run.json, or None when empty."""
+    return ",".join(authors) if authors else None
+
+
 def reviewer_problems(name):
-    """What stops this Reviewer before it runs. agy's login cannot be seen from outside: run_agy catches it."""
+    """What stops this Reviewer before it runs. agy's and claude's OAuth logins are not probed here: their runners
+    catch a signed-out error so `--auto` skips stay fast."""
     found = []
     if name == "muse":
         if not shutil.which("muse"):
@@ -223,22 +282,27 @@ def reviewer_problems(name):
             found.append("octofriend is not on PATH (install: npm install --global octofriend)")
         if not os.environ.get(OCTO_KEY):
             found.append(f"no Synthetic key: set {OCTO_KEY}")
+    elif name == "claude":
+        if not shutil.which(BINARIES["claude"]):
+            found.append("claude is not on PATH (install: curl -fsSL https://claude.ai/install.sh | bash)")
     return found
 
 
-def pick(a):
-    """(Reviewers in the order to try them, forced?). Exits 2 on an unknown name. A Follow-up goes to the earlier
-    run's Reviewer first, with the Fallback behind it, unless --reviewer forces one."""
+def pick(a, authors=()):
+    """(Reviewers in the order to try them, forced?). Exits 2 on an unknown name. Random Picks exclude every
+    Author family. A Follow-up goes to the earlier run's Reviewer first (unless it is in authors), with the Fallback
+    behind it, unless --reviewer forces one."""
+    pool = [r for r in REVIEWERS if r not in authors]
     prior = getattr(a, "prior", None)
-    if prior and not getattr(a, "reviewer", None) and prior.get("reviewer", "muse") in REVIEWERS:
+    if prior and not getattr(a, "reviewer", None) and prior.get("reviewer", "muse") in pool:
         first = prior.get("reviewer", "muse")
-        return [first] + random.sample([r for r in REVIEWERS if r != first], len(REVIEWERS) - 1), False
+        return [first] + random.sample([r for r in pool if r != first], len(pool) - 1), False
     choice = getattr(a, "reviewer", None) or os.environ.get("SECOND_OPINION_REVIEWER") or "random"
     if choice not in ("random", *REVIEWERS):
         out({"status": "error", "reason": f"unknown Reviewer {choice!r}: use random, " + ", ".join(REVIEWERS)},
             EXIT_USAGE)
     if choice == "random":
-        return random.sample(REVIEWERS, len(REVIEWERS)), False
+        return random.sample(pool, len(pool)), False
     return [choice], True
 
 
@@ -411,35 +475,41 @@ def on_stop(signum, frame):
     raise Stopped(signal.Signals(signum).name)
 
 
-def run_process(cmd, cwd, log_path, err_path, deadline, login_marker=None, env=None):
+def run_process(cmd, cwd, log_path, err_path, deadline, login_marker=None, env=None, stdin_path=None):
     """Run one Reviewer turn to completion or the deadline. Returns (returncode, why it was cut short or None)."""
-    with open(log_path, "w") as log, open(err_path, "w") as err:
-        try:
-            proc = subprocess.Popen(cmd, cwd=cwd, stdout=log, stderr=err, stdin=subprocess.DEVNULL, env=env,
-                                    start_new_session=True)
-        except (OSError, ValueError) as e:  # E2BIG, a NUL byte in an argument, the binary gone since the PATH check
-            return None, f"cannot start {cmd[0]}: {e}"
-        cut = None
-        try:
-            while True:
-                try:
-                    proc.wait(timeout=min(1.0, max(0.0, deadline - time.time())))
-                    break
-                except subprocess.TimeoutExpired:
-                    pass
-                if time.time() >= deadline:
-                    cut = "timeout"
-                elif login_marker and any(starts_with(p, login_marker) for p in (log_path, err_path)):
-                    cut = "login"
-                if cut:
-                    break
-        finally:  # cut short, or this script is being stopped: the Reviewer's own session dies with it
-            if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                proc.wait()
+    stdin_ctx = open(stdin_path, "rb") if stdin_path else None
+    try:
+        with open(log_path, "w") as log, open(err_path, "w") as err:
+            try:
+                proc = subprocess.Popen(cmd, cwd=cwd, stdout=log, stderr=err,
+                                        stdin=stdin_ctx if stdin_ctx is not None else subprocess.DEVNULL,
+                                        env=env, start_new_session=True)
+            except (OSError, ValueError) as e:  # E2BIG, a NUL byte in an argument, the binary gone since the PATH check
+                return None, f"cannot start {cmd[0]}: {e}"
+            cut = None
+            try:
+                while True:
+                    try:
+                        proc.wait(timeout=min(1.0, max(0.0, deadline - time.time())))
+                        break
+                    except subprocess.TimeoutExpired:
+                        pass
+                    if time.time() >= deadline:
+                        cut = "timeout"
+                    elif login_marker and any(starts_with(p, login_marker) for p in (log_path, err_path)):
+                        cut = "login"
+                    if cut:
+                        break
+            finally:  # cut short, or this script is being stopped: the Reviewer's own session dies with it
+                if proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+    finally:
+        if stdin_ctx is not None:
+            stdin_ctx.close()
     return proc.returncode, cut
 
 
@@ -638,26 +708,111 @@ def run_octo(root, run, turn, worktree, deadline, meta):
     return (*loose_json(text), {})
 
 
-RUNNERS = {"muse": run_muse, "agy": run_agy, "octo": run_octo}
+def claude_settings(git_common_dir):
+    """OS sandbox for Bash (blocks writes to $HOME, the real checkout, .git/ metadata and outbound network) plus
+    explicit tool allow/deny rules. Read, Grep, Glob and sandboxed Bash stay available inside the snapshot."""
+    return json.dumps({
+        "sandbox": {
+            "enabled": True,
+            "autoAllowBashIfSandboxed": True,
+            "allowUnsandboxedCommands": False,
+            "filesystem": {"denyWrite": [git_common_dir]},
+        },
+        "permissions": {
+            "allow": ["Read", "Grep", "Glob", "Bash"],
+            "deny": CLAUDE_DENY,
+        },
+    })
+
+
+def run_claude(root, run, turn, worktree, deadline, meta):
+    """One `claude -p` turn, sandboxed in --safe-mode over the snapshot worktree; returns (parsed answer, error,
+    notes for run.json if the answer is kept)."""
+    base = os.path.join(run, f"turn{turn}")
+    log, err = base + ".claude.json", base + ".claude.stderr"
+    with open(base + ".schema.json", encoding="utf-8") as f:
+        schema = f.read()
+    git_common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    cmd = [BINARIES["claude"], *CLAUDE_FLAGS, "--model", CLAUDE_MODEL,
+           "--effort", CLAUDE_EFFORT.get(meta["effort"], "high"),
+           "--settings", claude_settings(git_common), "--json-schema", schema]
+    if turn > 1:
+        sid = meta.get("claude_session_id")
+        if not sid:
+            return None, "claude: run.json has no session to resume", {}
+        cmd += ["--resume", sid]
+    else:
+        cmd += ["--session-id", meta["session_id"]]
+    env = {k: v for k, v in os.environ.items() if k not in HARNESS_ENV}
+    code, cut = run_process(cmd, worktree, log, err, deadline, env=env, stdin_path=base + ".prompt.md")
+    if cut == "timeout":
+        return None, f"claude: timeout after {round(deadline - meta['turn_started'])}s", {}
+    if code is None:
+        return None, f"claude: {cut}", {}
+    result = None
+    with open(log, errors="replace") as f:
+        text = f.read()
+    for candidate in [text] + text.splitlines()[::-1]:  # the whole output, else its last JSON line
+        try:
+            result = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(result, dict):
+            break
+        result = None
+    if not result or result.get("is_error") or result.get("subtype") != "success":
+        result = result or {}
+        why = result.get("error") or result.get("result")
+        detail = " | ".join(str(x).strip()[:300] for x in (result.get("subtype"), why, stderr_tail(err)) if x)
+        detail = detail or text.strip()[-300:] or "no output"
+        return None, f"claude exited {code}: {detail}", {}
+    notes = {}
+    if turn == 1 and result.get("session_id"):
+        notes["claude_session_id"] = result["session_id"]
+        notes["claude_worktree"] = worktree
+    if code != 0:
+        notes["warning"] = f"turn {turn}: claude exited {code} after a completed answer"
+    if isinstance(result.get("structured_output"), dict):
+        return result["structured_output"], None, notes
+    return (*json_object(result.get("result")), notes)
+
+
+RUNNERS = {"muse": run_muse, "agy": run_agy, "octo": run_octo, "claude": run_claude}
+
+
+def worktree_path_for(reviewer, run, turn, meta):
+    """Where this Reviewer's disposable worktree lives. claude's sits outside <git-common-dir> (in the system temp
+    dir) so its `denyWrite: [<git-common-dir>]` leaves the disposable tree writable for tests; Turn 2 reuses the
+    exact path recorded on Turn 1 so `--resume` finds the session."""
+    if reviewer == "octo":
+        return None
+    if reviewer == "claude":
+        return meta.get("claude_worktree") or os.path.join(
+            tempfile.gettempdir(), f"second-opinion-{meta['run_id']}", "claude.worktree")
+    return os.path.join(run, f"{reviewer}.worktree" if reviewer in FIXED_WORKTREE else f"turn{turn}.worktree")
 
 
 def run_turn(reviewer, root, run, turn, prompt, schema, meta, deadline):
     """One Reviewer turn in a fresh worktree of the snapshot; returns (parsed final answer, error). The worktree
-    path depends on the turn for muse and is fixed for agy, whose conversation belongs to its workspace. octo has
-    no tools, so it gets no worktree."""
+    path depends on the turn for muse and is fixed for agy and claude, whose sessions belong to their workspace.
+    octo has no tools, so it gets no worktree."""
     for ext, body in (("prompt.md", prompt), ("schema.json", json.dumps(schema))):
         with open(os.path.join(run, f"turn{turn}.{ext}"), "w", encoding="utf-8") as f:
             f.write(body)
     meta["turn_started"] = time.time()
     if deadline - time.time() < 1:
         return None, "timeout: the review budget is spent"
-    worktree = None
-    if reviewer != "octo":
-        worktree = os.path.join(run, "agy.worktree" if reviewer == "agy" else f"turn{turn}.worktree")
+    worktree = worktree_path_for(reviewer, run, turn, meta)
+    temp_parent = os.path.dirname(worktree) if reviewer == "claude" else None
+    if worktree:
+        if temp_parent:
+            os.makedirs(temp_parent, exist_ok=True)
         try:
             git("worktree", "add", "--detach", worktree, meta["snapshot"])
         except subprocess.CalledProcessError as e:
             remove_worktree(worktree)
+            if temp_parent:
+                shutil.rmtree(temp_parent, ignore_errors=True)
             return None, f"cannot create the snapshot worktree: {e.stderr.strip()}"
     try:
         answer, error, notes = RUNNERS[reviewer](root, run, turn, worktree, deadline, meta)
@@ -666,13 +821,16 @@ def run_turn(reviewer, root, run, turn, prompt, schema, meta, deadline):
     finally:  # whatever happens after `worktree add`
         if worktree:
             remove_worktree(worktree)
+        if temp_parent:
+            shutil.rmtree(temp_parent, ignore_errors=True)
     if error:
         return None, error
     key = schema["required"][0]  # "findings" or "responses": a list of objects, or no answer at all
     if not isinstance(answer.get(key), list) or not all(isinstance(x, dict) for x in answer[key]):
         return None, f"{reviewer}: the answer's {key} is not a list of objects: " + json.dumps(answer)[:300]
-    if "conversation_id" in notes:  # only a kept answer may change run.json
-        meta["conversation_id"] = notes["conversation_id"]
+    for session_key in ("conversation_id", "claude_session_id", "claude_worktree"):
+        if session_key in notes:  # only a kept answer may change run.json
+            meta[session_key] = notes[session_key]
     if "warning" in notes:
         meta.setdefault("warnings", []).append(notes["warning"])
     return answer, None
@@ -730,7 +888,28 @@ def new_run(root, target, a):
                  "timeout": a.timeout, "started": now, "deadline": now + a.timeout}
 
 
+def check_claude_auth():
+    """Return None when claude is logged in (or ANTHROPIC_API_KEY is set), else an error message or note."""
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        return None, None
+    env = {k: v for k, v in os.environ.items() if k not in HARNESS_ENV}
+    try:
+        proc = subprocess.run([BINARIES["claude"], "auth", "status"], capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, env=env, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None, "claude's login could not be checked"
+    try:
+        info = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None, "claude's login is only checked when it reviews"
+    if isinstance(info, dict) and info.get("loggedIn") is False:
+        return "no Claude credentials: run `claude auth login` or set ANTHROPIC_API_KEY", None
+    return None, None
+
+
 def cmd_check(a):
+    authors = resolve_authors(a)
+    author = author_label(authors)
     found = repo_problems()
     if found:
         unavailable("; ".join(found))
@@ -749,22 +928,35 @@ def cmd_check(a):
             text = (version.stdout or version.stderr).strip()
             reviewers[name] = ({"ok": True, "version": text} if version.returncode == 0 else
                                {"ok": False, "problems": [f"`{' '.join(cmd)}` exited {version.returncode}: {text}"]})
+    if reviewers["claude"]["ok"]:
+        auth_err, auth_note = check_claude_auth()
+        if auth_err:
+            reviewers["claude"] = {"ok": False, "problems": [auth_err]}
+        elif auth_note:
+            reviewers["claude"]["note"] = auth_note
     reviewers["agy"].setdefault("note", "agy's login is only checked when it reviews")
     reviewers["octo"].setdefault("note", "octo's Synthetic key is only tried when it reviews")
-    if not any(r["ok"] for r in reviewers.values()):
-        unavailable("no Reviewer can run: " + "; ".join(p for r in reviewers.values() for p in r["problems"]),
-                    reviewers=reviewers)
-    out({"status": "ok", "reviewers": reviewers})
+    eligible = [n for n in REVIEWERS if n not in authors]
+    extra = {"reviewers": reviewers, **({"author": author} if author else {})}
+    if not any(reviewers[n]["ok"] for n in eligible):
+        problems = [p for n in eligible for p in reviewers[n].get("problems", [])]
+        for excluded in authors:
+            if reviewers[excluded]["ok"]:
+                problems.append(f"{excluded} is excluded as the Author")
+        unavailable("no Reviewer can run: " + "; ".join(problems), **extra)
+    out({"status": "ok", **extra})
 
 
 def cmd_review(a):
+    authors = resolve_authors(a)
+    author = author_label(authors)
     a.prior = load_followup(a) if a.target == "diff" else None
     if a.target == "diff" and not a.prior:
         auto = auto_followup(a)
         if auto:
             a.followup = auto
             a.prior = load_followup(argparse.Namespace(followup=auto, base="HEAD"))
-    order, forced = pick(a)
+    order, forced = pick(a, authors)
     found = repo_problems()
     skipped = {r: reviewer_problems(r) for r in order}
     runnable = [r for r in order if not skipped[r]]
@@ -830,6 +1022,11 @@ def cmd_review(a):
 
     run, meta = new_run(root, a.target, a)
     meta.update(snapshot=snap, base=base, plan=a.plan if a.target == "plan" else None)
+    if author:
+        meta["author"] = author
+    if forced and order[0] in authors:
+        meta.setdefault("warnings", []).append(
+            f"forced Reviewer {order[0]!r} matches the Author's own family ({author})")
     if a.prior:
         meta["followup_of"] = a.followup
     if a.target == "diff" and stats["code_lines"] > LARGE_DIFF_LINES:
@@ -865,7 +1062,9 @@ def cmd_review(a):
     meta["findings"] = findings
     json.dump(meta, open(os.path.join(run, "run.json"), "w"), indent=2)
     log_attempt(a, "reviewed", snap, base, stats, run)
-    out({"status": "ok", "run": run, "reviewer": meta["reviewer"], **({"fallback": fallback} if fallback else {}),
+    out({"status": "ok", "run": run, "reviewer": meta["reviewer"],
+         **({"author": author} if author else {}),
+         **({"fallback": fallback} if fallback else {}),
          **({"followup_of": a.followup} if a.prior else {}),
          "target": a.target, "snapshot": snap, "base": base, **stats,
          "findings": [dict(f, blocking=f.get("severity") not in ADVISORY) for f in findings
@@ -1202,8 +1401,14 @@ def main():
     common.add_argument("--intent", help="what the Author meant the change or Plan to do")
     common.add_argument("--reviewer", choices=["random", *REVIEWERS],
                         help="force a Reviewer (default: $SECOND_OPINION_REVIEWER, else random)")
+    common.add_argument("--author", choices=["none", *REVIEWERS],
+                        help="Author's family to exclude from random Picks (default: $SECOND_OPINION_AUTHOR, else "
+                             "auto-detected from harness env; 'none' disables)")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("check"); p.set_defaults(fn=cmd_check)
+    p = sub.add_parser("check")
+    p.add_argument("--author", choices=["none", *REVIEWERS],
+                   help="Author's family to exclude when checking whether a Reviewer can run")
+    p.set_defaults(fn=cmd_check)
     p = sub.add_parser("review"); rs = p.add_subparsers(dest="target", required=True)
     d = rs.add_parser("diff", parents=[common]); d.add_argument("--base", default="HEAD")
     d.add_argument("--auto", action="store_true")
