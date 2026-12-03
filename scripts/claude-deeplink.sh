@@ -11,6 +11,10 @@
 # By default it COPIES a portable link (no cwd) to the clipboard and prints it
 # to stdout, so you can share it; pass -o/--open to actually launch a session.
 #
+# Before encoding, the prompt is rewritten by Haiku (`claude -p --model haiku`)
+# into a clearer, more detailed one; pass -n/--raw to keep it verbatim. If the
+# rewrite fails, comes back empty or exceeds the limit, the original is used.
+#
 # Examples:
 #   claude-deeplink.sh "review the open PRs"        # copy + print a shareable link
 #   claude-deeplink.sh -o -d "$PWD" "review the open PRs"     # open a session here
@@ -43,6 +47,7 @@ stays portable — safe to share, since it carries no machine-local path):
 Prompt:
   -q, --prompt TEXT  Prompt text to pre-fill (max 5000 chars; use real
                      newlines, they're encoded for you).
+  -n, --raw          Don't rewrite the prompt with Haiku first.
 
 Action (default: copy to clipboard and print):
   -c, --copy         Copy the URL to the clipboard and print it (default).
@@ -80,6 +85,7 @@ home=0
 action="copy"
 use_code=0
 prompt_set=0
+enhance=1
 
 positional=()
 
@@ -93,6 +99,7 @@ while [[ $# -gt 0 ]]; do
 	-p | --print) action="print"; shift ;;
 	-c | --copy) action="copy"; shift ;;
 	--code) use_code=1; shift ;;
+	-n | --raw) enhance=0; shift ;;
 	-h | --help) usage; exit 0 ;;
 	--) shift; positional+=("$@"); break ;;
 	-*) echo "$PROG: unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -108,6 +115,41 @@ fi
 if [[ ${#prompt} -gt 5000 ]]; then
 	echo "$PROG: prompt is ${#prompt} chars; the limit is 5000." >&2
 	exit 2
+fi
+
+# --- enhance prompt ---------------------------------------------------------
+ENHANCE_SYSTEM_PROMPT="You rewrite a short request into a clear, detailed prompt for Claude Code, an agentic coding assistant. State the goal, the likely scope, concrete steps or checks worth doing, and what done looks like. Do not invent facts the request doesn't imply (file names, repos, versions); where something is unknown, tell the assistant to find out or ask. Keep the user's intent and voice; write it as the user speaking to the assistant. Output ONLY the rewritten prompt: no preamble, no quotes, no code fences. Stay under 3000 characters. The prompt is shared with other people, so never mention local paths, the working directory, platform or personal details from your environment."
+
+enhance_prompt() {
+	command -v claude >/dev/null 2>&1 || { echo "$PROG: claude not found; using prompt as given." >&2; return 1; }
+	echo "$PROG: rewriting prompt with haiku..." >&2
+	# An empty dir with no setting sources keeps CLAUDE.md, the repo and its
+	# git status out of the rewrite, so the shared link stays portable.
+	local out scratch rc=0
+	scratch="$(mktemp -d)"
+	out="$(cd "$scratch" && printf '%s' "$1" | claude -p --model haiku \
+		--system-prompt "$ENHANCE_SYSTEM_PROMPT" --setting-sources "" \
+		--tools "" --strict-mcp-config --no-session-persistence)" || rc=$?
+	rmdir "$scratch" 2>/dev/null || true
+	if [[ $rc -ne 0 ]]; then
+		echo "$PROG: rewrite failed; using prompt as given." >&2
+		return 1
+	fi
+	if [[ -z "${out//[[:space:]]/}" ]]; then
+		echo "$PROG: rewrite was empty; using prompt as given." >&2
+		return 1
+	fi
+	if [[ ${#out} -gt 5000 ]]; then
+		echo "$PROG: rewrite is ${#out} chars (limit 5000); using prompt as given." >&2
+		return 1
+	fi
+	printf '%s' "$out"
+}
+
+if [[ $enhance -eq 1 && -n "$prompt" ]]; then
+	if enhanced="$(enhance_prompt "$prompt")"; then
+		prompt="$enhanced"
+	fi
 fi
 
 # --- resolve working directory ---------------------------------------------
