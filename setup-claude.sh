@@ -12,16 +12,19 @@ source "$DOTFILESDIR/setup/core/utils.sh"
 
 # Colors are already defined in init.sh (sourced by utils.sh)
 
-# Ensure showClearContextOnPlanAccept is set in Claude settings
+# Ensure showClearContextOnPlanAccept and the auto default permission mode are
+# set in Claude settings. defaultMode "auto" only takes effect from user or
+# managed settings, so it goes here rather than in a project or a plugin.
 CLAUDE_SETTINGS_FILE="$HOME/.claude/settings.json"
+CLAUDE_SETTINGS_PATCH='.showClearContextOnPlanAccept = true | .permissions.defaultMode = "auto"'
 mkdir -p "$HOME/.claude"
 if [[ -f "$CLAUDE_SETTINGS_FILE" ]]; then
-    jq '. + {"showClearContextOnPlanAccept": true}' "$CLAUDE_SETTINGS_FILE" > "$CLAUDE_SETTINGS_FILE.tmp"
+    jq "$CLAUDE_SETTINGS_PATCH" "$CLAUDE_SETTINGS_FILE" > "$CLAUDE_SETTINGS_FILE.tmp"
     mv "$CLAUDE_SETTINGS_FILE.tmp" "$CLAUDE_SETTINGS_FILE"
 else
-    echo '{"showClearContextOnPlanAccept": true}' > "$CLAUDE_SETTINGS_FILE"
+    jq -n "$CLAUDE_SETTINGS_PATCH" > "$CLAUDE_SETTINGS_FILE"
 fi
-print_status "Set showClearContextOnPlanAccept in Claude settings"
+print_status "Set showClearContextOnPlanAccept and auto default mode in Claude settings"
 
 # Setup Gemini configuration
 print_status "Setting up Gemini configuration"
