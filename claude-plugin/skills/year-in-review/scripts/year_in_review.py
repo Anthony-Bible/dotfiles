@@ -798,12 +798,16 @@ def _num(v):
 _METRIC_RE = re.compile(r"[a-z0-9][a-z0-9_ -]{0,39}")
 
 
-def _key(k):
-    """A safe lowercased metric or list name, or None: short, plain, and nothing the secret scrubber would touch."""
-    if not isinstance(k, str):
+def _key(k, pattern=_METRIC_RE):
+    """A safe lowercased metric, list or connector name, or None: short, plain, and nothing the secret scrubber
+    would touch (checked before lowercasing: some secret patterns are case-sensitive)."""
+    if not isinstance(k, str) or _SECRET_RE.search(k):
         return None
     k = k.lower()
-    return k if _METRIC_RE.fullmatch(k) and not _SECRET_RE.search(k) else None
+    return k if pattern.fullmatch(k) and not _SECRET_RE.search(k) else None
+
+
+_CONNECTOR_RE = re.compile(r"[a-z0-9_-]{1,40}")
 
 
 def _counts(d):
@@ -817,8 +821,11 @@ def clean_connectors(raw, since, until):
         return out
     lo, hi = since.isoformat()[:7], until.isoformat()[:7]
     for key, v in raw.items():
-        key = key.lower() if isinstance(key, str) else key
-        if not isinstance(key, str) or not re.fullmatch(r"[a-z0-9_-]{1,40}", key) or not isinstance(v, dict):
+        key = _key(key, _CONNECTOR_RE)
+        if key is None or not isinstance(v, dict):
+            continue
+        if key in out:
+            log("live connectors: duplicate entry %r ignored (names are case-insensitive)" % key)
             continue
         status = v.get("status") if v.get("status") in ("ok", "skipped", "error") else "ok"
         e = {"label": scrub(str(v.get("label") or key), 40), "status": status}
@@ -1038,7 +1045,9 @@ def collect(args):
             live = clean_connectors(raw, since, until)
             if raw and not live:
                 raise ValueError("no entry matched the connectors.json shape (lowercase keys, objects of counts)")
-        except (OSError, ValueError) as e:
+        except OSError as e:  # the path stays out of the Stats File
+            sources["live"] = {"status": "error", "note": "%s: %s (connectors file)" % (type(e).__name__, e.strerror)}
+        except ValueError as e:
             sources["live"] = {"status": "error", "note": "%s: %s" % (type(e).__name__, str(e)[:160])}
             log("live connectors: %s" % sources["live"]["note"])
         for k, v in live.items():

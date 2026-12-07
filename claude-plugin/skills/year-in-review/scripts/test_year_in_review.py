@@ -678,13 +678,32 @@ class ReviewRegressionsRound4(unittest.TestCase):
         self.assertEqual(out["gmail"]["top"], {})
         json.loads(json.dumps(out, allow_nan=False))
 
+    def test_secret_and_duplicate_connector_names(self):
+        raw = {"ghp_" + "a" * 36: {"totals": {"sent": 1}}, "Slack": {"totals": {"a": 1}}, "slack": {"totals": {"b": 2}},
+               "gmail": {"totals": {"AKIAIOSFODNN7EXAMPLE": 1, "sent": 2}}}
+        out = yir.clean_connectors(raw, SINCE, UNTIL)
+        self.assertEqual(sorted(out), ["gmail", "slack"])
+        self.assertEqual(out["slack"]["totals"], {"a": 1})
+        self.assertEqual(out["gmail"]["totals"], {"sent": 2})
+
+    def test_missing_connectors_path_stays_out_of_the_stats_file(self):
+        empty, tmp = tempfile.mkdtemp(), tempfile.mkdtemp()
+        out, path = os.path.join(tmp, "stats.json"), os.path.join(tmp, "xyz-private", "c.json")
+        yir.main(["collect", "--year", "2026", "--out", out, "--claude-dir", empty, "--cowork-dir", empty,
+                  "--skip", "github", "--skip", "gitlab", "--skip", "shell", "--connectors", path])
+        with open(out) as fh:
+            st = json.load(fh)
+        self.assertEqual(st["sources"]["live"]["status"], "error")
+        self.assertNotIn("xyz-private", json.dumps(st))
+
     def test_error_notes_are_scrubbed_and_junk_files_are_errors(self):
         empty, tmp = tempfile.mkdtemp(), tempfile.mkdtemp()
         out = os.path.join(tmp, "stats.json")
         junk = os.path.join(tmp, "connectors.json")
         with open(junk, "w") as fh:
             json.dump({"slack": [1, 2]}, fh)
-        for path, want in ((os.path.join(os.path.expanduser("~"), "no-such-dir", "c.json"), "~"), (junk, "shape")):
+        for path, want in ((os.path.join(os.path.expanduser("~"), "no-such-dir", "c.json"), "connectors file"),
+                           (junk, "shape")):
             yir.main(["collect", "--year", "2026", "--out", out, "--claude-dir", empty, "--cowork-dir", empty,
                       "--skip", "github", "--skip", "gitlab", "--skip", "shell", "--connectors", path])
             with open(out) as fh:
