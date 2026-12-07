@@ -1119,6 +1119,10 @@ def project_storage(day_bytes, today, horizon_days, recent_days=RECENT_DAYS, max
     avg uses every day since the oldest file, but never more than max_window days (the retention period: a
     straggler older than that can't stretch the window and dilute the rate); recent uses the last recent_days
     only. Usage tends to grow, so the two together give an honest range."""
+    later = Counter()
+    for d, b in day_bytes.items():  # a future day (restored mtime, clock skew) is bytes on disk today
+        later[min(d, today)] += b
+    day_bytes = later
     if max_window is not None:  # 0 keeps nothing
         day_bytes = {d: b for d, b in day_bytes.items() if (today - d).days < max_window}
     total = sum(day_bytes.values())
@@ -1173,7 +1177,7 @@ def retention_info(claude_dir, today=None, target_days=SUGGESTED_DAYS, user_sett
                 st = os.stat(os.path.join(dirpath, f))
             except OSError:
                 continue
-            day = min(dt.date.fromtimestamp(st.st_mtime), today)  # a future mtime (restore, skew) is on disk today
+            day = min(dt.date.fromtimestamp(st.st_mtime), today)  # future mtimes: see project_storage
             day_bytes[day] += st.st_size
             if f.endswith(".jsonl"):
                 oldest_transcript = min(day, oldest_transcript or day)

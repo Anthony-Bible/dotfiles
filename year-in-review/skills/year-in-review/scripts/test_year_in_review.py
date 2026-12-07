@@ -765,6 +765,8 @@ class RetentionSpan(unittest.TestCase):
         os.makedirs(os.path.dirname(notes))
         with open(notes, "wb") as fh:
             fh.write(b"x" * 50)
+        t = dt.datetime.combine(today, dt.time(12)).timestamp()
+        os.utime(notes, (t, t))
         info = yir.retention_info(root, today=today, user_settings=settings, managed=())  # no transcripts yet
         self.assertEqual(info["on_disk"]["bytes_on_disk"], 0)
         self.assertEqual(info["projected_suggested_bytes"], {"avg": 0, "recent": 0})
@@ -776,6 +778,11 @@ class RetentionSpan(unittest.TestCase):
         info = yir.retention_info(root, today=today, user_settings=settings, managed=())
         self.assertEqual(info["on_disk"]["days_on_disk"], 1)  # counted as today's bytes, nothing invented
         self.assertEqual(info["on_disk"]["bytes_on_disk"], 550)
+
+    def test_project_storage_folds_future_days_into_today(self):
+        today = dt.date(2026, 12, 7)
+        p = yir.project_storage({dt.date(2027, 1, 1): 500, today: 500}, today, 400)
+        self.assertEqual((p["days_on_disk"], p["bytes_on_disk"], p["avg_bytes_per_day"]), (1, 1000, 1000))
 
     def test_zero_retention_projects_nothing(self):
         root, cfg = tempfile.mkdtemp(), tempfile.mkdtemp()
