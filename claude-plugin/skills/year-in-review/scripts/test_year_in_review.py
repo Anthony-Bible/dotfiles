@@ -1,0 +1,474 @@
+"""Contract and property tests for year_in_review.py.
+
+  python3 -m unittest discover -s claude-plugin/skills/year-in-review/scripts
+"""
+import datetime as dt
+import importlib.util
+import json
+import os
+import random
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+_spec = importlib.util.spec_from_file_location("yir", os.path.join(HERE, "year_in_review.py"))
+yir = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(yir)
+
+SINCE, UNTIL = dt.date(2026, 1, 1), dt.date(2026, 12, 31)
+SEEDS = range(40)
+
+
+def _ts(rng, year=2026):
+    start = dt.datetime(year, 1, 1, tzinfo=dt.timezone.utc)
+    return start + dt.timedelta(seconds=rng.randrange(0, 366 * 86400))
+
+
+def gen_records(rng, n_sessions=6, n_events=60, spill=False):
+    """Random normalised records. spill=True puts some events outside the Review Year."""
+    recs = []
+    sids = ["s%d" % i for i in range(n_sessions)]
+    for sid in sids:
+        surface = rng.choice(["terminal", "desktop_app", "automation", "cowork"])
+        recs.append({"kind": "session", "id": sid, "source": rng.choice(["claude_code", "cowork"]),
+                     "surface": surface, "project": rng.choice(["alpha", "beta", "~"]),
+                     "interactive": surface != "automation", "subagent": rng.random() < 0.15})
+    for i in range(n_events):
+        ts = _ts(rng, rng.choice([2025, 2026, 2027]) if spill else 2026)
+        sid = rng.choice(sids)
+        if rng.random() < 0.4:
+            recs.append({"kind": "prompt", "id": "p%d" % i, "ts": ts, "source": "claude_code", "session": sid,
+                         "text": rng.choice(["fix the build please", "ship it", None]),
+                         "command": rng.choice([None, None, "clear"])})
+        else:
+            recs.append({"kind": "assistant", "id": "m%d" % rng.randrange(n_events), "ts": ts,
+                         "source": "claude_code", "session": sid, "model": rng.choice(["opus", "haiku"]),
+                         "usage": {"output_tokens": rng.randrange(1, 500), "input_tokens": rng.randrange(1, 9)},
+                         "tools": rng.sample(["Bash", "Read", "Edit"], rng.randrange(0, 3)),
+                         "block": "b%d" % i})
+    return recs
+
+
+def flatten(claude):
+    return json.loads(json.dumps(claude, default=str))
+
+
+class AggregateProperties(unittest.TestCase):
+    def test_duplicated_input_changes_nothing(self):
+        for seed in SEEDS:
+            recs = gen_records(random.Random(seed))
+            once, _ = yir.aggregate(recs, SINCE, UNTIL)
+            twice, _ = yir.aggregate(recs + [dict(r) for r in recs], SINCE, UNTIL)
+            self.assertEqual(flatten(once), flatten(twice), "seed %d" % seed)
+
+    def test_input_order_does_not_matter(self):
+        for seed in SEEDS:
+            rng = random.Random(seed)
+            recs = gen_records(rng)
+            shuffled = list(recs)
+            rng.shuffle(shuffled)
+            a, _ = yir.aggregate(recs, SINCE, UNTIL)
+            b, _ = yir.aggregate(shuffled, SINCE, UNTIL)
+            self.assertEqual(flatten(a)["totals"], flatten(b)["totals"], "seed %d" % seed)
+
+    def test_daily_and_monthly_sum_to_totals(self):
+        for seed in SEEDS:
+            c, _ = yir.aggregate(gen_records(random.Random(seed)), SINCE, UNTIL)
+            t = c["totals"]
+            self.assertEqual(sum(v["prompts"] for v in c["daily"].values()), t["prompts"])
+            self.assertEqual(sum(v["prompts"] for v in c["monthly"].values()), t["prompts"])
+            self.assertEqual(sum(v["sessions"] for v in c["daily"].values()), t["sessions"])
+            self.assertEqual(sum(v["output_tokens"] for v in c["daily"].values()), t["tokens"]["output_tokens"])
+            self.assertEqual(sum(c["hour_of_day"]), t["prompts"])
+            self.assertEqual(sum(c["weekday"]), t["prompts"])
+
+    def test_nothing_outside_the_review_year(self):
+        for seed in SEEDS:
+            c, hl = yir.aggregate(gen_records(random.Random(seed), spill=True), SINCE, UNTIL)
+            for d in c["daily"]:
+                self.assertTrue(SINCE <= dt.date.fromisoformat(d) <= UNTIL, d)
+            for h in hl:
+                self.assertTrue(SINCE <= dt.date.fromisoformat(h["date"]) <= UNTIL, h)
+
+    def test_streak_never_exceeds_active_days(self):
+        for seed in SEEDS:
+            t = yir.aggregate(gen_records(random.Random(seed)), SINCE, UNTIL)[0]["totals"]
+            self.assertLessEqual(t["longest_streak_days"], t["active_days"])
+
+    def test_repeated_message_counts_usage_once_and_tools_per_block(self):
+        base = {"kind": "assistant", "id": "msg_1", "source": "claude_code", "session": "s",
+                "ts": dt.datetime(2026, 5, 1, 12, tzinfo=dt.timezone.utc), "model": "opus"}
+        recs = [dict(base, usage={"output_tokens": 100}, tools=["Bash"], block="b1"),
+                dict(base, usage={"output_tokens": 100}, tools=["Read"], block="b2"),
+                dict(base, usage={"output_tokens": 100}, tools=["Bash"], block="b1")]
+        c, _ = yir.aggregate(recs, SINCE, UNTIL)
+        self.assertEqual(c["totals"]["assistant_messages"], 1)
+        self.assertEqual(c["totals"]["tokens"]["output_tokens"], 100)
+        self.assertEqual(c["tools"], {"Bash": 1, "Read": 1})
+
+    def test_streamed_usage_keeps_the_largest(self):
+        base = {"kind": "assistant", "id": "msg_1", "source": "cowork", "session": "s", "tools": [],
+                "ts": dt.datetime(2026, 5, 1, 12, tzinfo=dt.timezone.utc), "model": "opus"}
+        recs = [dict(base, usage={"output_tokens": 8}, block="b1"), dict(base, usage={"output_tokens": 900},
+                                                                          block="b2")]
+        c, _ = yir.aggregate(recs, SINCE, UNTIL)
+        self.assertEqual(c["totals"]["tokens"]["output_tokens"], 900)
+
+    def test_idle_gaps_add_no_active_time(self):
+        base = dt.datetime(2026, 4, 1, 9, tzinfo=dt.timezone.utc)
+        recs = [{"kind": "session", "id": "s", "source": "claude_code", "surface": "terminal", "project": "x",
+                 "interactive": True, "subagent": False}]
+        # 10 min of work, a 5-hour gap, 20 min of work: 30 active minutes, never more
+        for i, m in enumerate([0, 10, 310, 320, 330]):
+            recs.append({"kind": "prompt", "id": "p%d" % i, "ts": base + dt.timedelta(minutes=m),
+                         "source": "claude_code", "session": "s", "text": "go on", "command": None})
+        c, _ = yir.aggregate(recs, SINCE, UNTIL)
+        self.assertEqual(c["longest_session"]["active_minutes"], 30)
+
+    def test_active_time_never_exceeds_wall_span(self):
+        for seed in SEEDS:
+            rng = random.Random(seed)
+            recs = gen_records(rng)
+            c, _ = yir.aggregate(recs, SINCE, UNTIL)
+            spans = {}
+            for r in recs:
+                if r["kind"] != "session":
+                    a, b = spans.get(r["session"], (r["ts"], r["ts"]))
+                    spans[r["session"]] = (min(a, r["ts"]), max(b, r["ts"]))
+            longest = max(((b - a).total_seconds() / 60 for a, b in spans.values()), default=0)
+            if c["longest_session"]:
+                self.assertLessEqual(c["longest_session"]["active_minutes"], round(longest) + 1)
+
+    def test_automation_prompts_are_not_human_prompts(self):
+        ts = dt.datetime(2026, 3, 1, 9, tzinfo=dt.timezone.utc)
+        recs = [{"kind": "session", "id": "a", "source": "claude_code", "surface": "automation", "project": "x",
+                 "interactive": False, "subagent": False},
+                {"kind": "prompt", "id": "p", "ts": ts, "source": "claude_code", "session": "a",
+                 "text": "rewrite this prompt", "command": None}]
+        c, hl = yir.aggregate(recs, SINCE, UNTIL)
+        self.assertEqual(c["totals"]["prompts"], 0)
+        self.assertEqual(c["totals"]["automation_prompts"], 1)
+        self.assertEqual(c["totals"]["automation_sessions"], 1)
+        self.assertEqual(hl, [])
+
+
+class Scrub(unittest.TestCase):
+    SECRETS = ["sk-ant-api03-" + "A1b2" * 10, "ghp_" + "x9" * 18, "AKIAABCDEFGHIJKLMNOP", "glpat-abcdEFGH1234ijkl",
+               "xoxb-1234567890-abcdefghij", "eyJhbGciOi.eyJzdWIiOiIx.SflKxwRJSMeKKF2QT4",
+               "deadbeef" * 5, "password=hunter2hunter2", "someone@example.com"]
+
+    def test_no_secret_survives_in_any_context(self):
+        for seed in SEEDS:
+            rng = random.Random(seed)
+            secret = rng.choice(self.SECRETS)
+            words = ["please", "fix", "the", "deploy", "with", "key", secret, "now"]
+            rng.shuffle(words)
+            out = yir.scrub(" ".join(words), limit=10_000)
+            self.assertNotIn(secret, out)
+            core = secret.split("=")[-1].split("@")[0]
+            self.assertNotIn(core, out)
+
+    def test_paths_urls_and_length(self):
+        out = yir.scrub(yir.HOME + "/src/app see https://example.com/a?token=zzz " + "x" * 500)
+        self.assertNotIn(yir.HOME, out)
+        self.assertIn("example.com", out)
+        self.assertNotIn("token=zzz", out)
+        self.assertLessEqual(len(out), yir.HIGHLIGHT_MAX)
+
+    def test_ordinary_paths_survive(self):
+        self.assertIn("claude-plugin/skills/year-in-review/scripts", yir.scrub("edit claude-plugin/skills/year-in-review/scripts"))
+
+
+class ClaudeCodeParser(unittest.TestCase):
+    def _write(self, lines):
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "s.jsonl")
+        with open(p, "w") as fh:
+            fh.write("\n".join(json.dumps(x) for x in lines))
+        return p
+
+    def test_fixture(self):
+        common = {"sessionId": "S", "cwd": yir.HOME + "/proj/.claude/worktrees/feat-x", "entrypoint": "cli"}
+        lines = [
+            dict(common, type="user", uuid="u1", timestamp="2026-06-01T10:00:00Z", origin={"kind": "human"},
+                 message={"role": "user", "content": "build the thing"}),
+            dict(common, type="user", uuid="u2", timestamp="2026-06-01T10:00:01Z",
+                 message={"role": "user", "content": "<command-name>/clear</command-name>"}),
+            dict(common, type="user", uuid="u3", timestamp="2026-06-01T10:00:02Z", isCompactSummary=True,
+                 message={"role": "user", "content": "This session is being continued..."}),
+            dict(common, type="user", uuid="u4", timestamp="2026-06-01T10:00:03Z",
+                 message={"role": "user", "content": [{"type": "tool_result", "content": "ok"}]}),
+            dict(common, type="assistant", uuid="a1", timestamp="2026-06-01T10:00:04Z",
+                 message={"id": "m1", "model": "claude-opus-5-5", "usage": {"output_tokens": 50},
+                          "content": [{"type": "tool_use", "name": "Bash"}]}),
+            dict(common, type="assistant", uuid="a2", timestamp="2026-06-01T10:00:05Z",
+                 message={"id": "m1", "model": "claude-opus-5-5", "usage": {"output_tokens": 50},
+                          "content": [{"type": "text", "text": "done"}]}),
+        ]
+        recs = list(yir.parse_claude_code_file(self._write(lines)))
+        sess = [r for r in recs if r["kind"] == "session"]
+        self.assertEqual(len(sess), 1)
+        self.assertEqual(sess[0]["project"], "proj")
+        self.assertEqual(sess[0]["surface"], "terminal")
+        c, _ = yir.aggregate(recs, SINCE, UNTIL)
+        self.assertEqual(c["totals"]["prompts"], 1)  # the typed prompt only: /clear, summary, tool result excluded
+        self.assertEqual(c["totals"]["slash_commands"], 1)
+        self.assertEqual(c["slash_commands"], {"clear": 1})
+        self.assertEqual(c["totals"]["tokens"]["output_tokens"], 50)
+        self.assertEqual(c["tools"], {"Bash": 1})
+
+    def test_harness_written_lines_are_not_prompts(self):
+        common = {"sessionId": "M", "cwd": "/tmp/x", "entrypoint": "cli", "type": "user"}
+        lines = [
+            dict(common, uuid="1", timestamp="2026-06-01T10:00:00Z", isMeta=True,
+                 message={"role": "user", "content": "Base directory for this skill: /x"}),
+            dict(common, uuid="2", timestamp="2026-06-01T10:00:01Z", promptSource="system",
+                 origin={"kind": "peer"}, message={"role": "user", "content": "Another Claude session sent a message"}),
+            dict(common, uuid="3", timestamp="2026-06-01T10:00:02Z",
+                 message={"role": "user", "content": 'Task "Build it" completed. Use read_transcript'}),
+            dict(common, uuid="4", timestamp="2026-06-01T10:00:03Z", isSynthetic=True,
+                 message={"role": "user", "content": "anything"}),
+            dict(common, uuid="5", timestamp="2026-06-01T10:00:04Z", origin={"kind": "human"},
+                 message={"role": "user", "content": "the only real one"}),
+        ]
+        c, _ = yir.aggregate(list(yir.parse_claude_code_file(self._write(lines))), SINCE, UNTIL)
+        self.assertEqual(c["totals"]["prompts"], 1)
+
+    def test_headless_sdk_session_is_automation(self):
+        lines = [{"type": "user", "uuid": "u", "sessionId": "H", "entrypoint": "sdk-cli", "cwd": "/tmp",
+                  "timestamp": "2026-06-01T10:00:00Z", "message": {"role": "user", "content": "rewrite"}}]
+        sess = [r for r in yir.parse_claude_code_file(self._write(lines)) if r["kind"] == "session"]
+        self.assertEqual(sess[0]["surface"], "automation")
+
+
+class Forges(unittest.TestCase):
+    def test_github_graphql_shape(self):
+        payload = {"data": {"viewer": {"login": "me", "contributionsCollection": {
+            "totalCommitContributions": 3, "totalPullRequestContributions": 1, "totalIssueContributions": 0,
+            "totalPullRequestReviewContributions": 0, "totalRepositoryContributions": 0,
+            "restrictedContributionsCount": 2,
+            "contributionCalendar": {"totalContributions": 5, "weeks": [{"contributionDays": [
+                {"date": "2026-01-01", "contributionCount": 2}, {"date": "2026-01-02", "contributionCount": 3},
+                {"date": "2026-01-04", "contributionCount": 0}]}]},
+            "commitContributionsByRepository": [{"repository": {"nameWithOwner": "me/a", "isPrivate": True,
+                                                                "primaryLanguage": {"name": "Go"}},
+                                                 "contributions": {"totalCount": 3}}],
+            "pullRequestContributionsByRepository": [{"repository": {"nameWithOwner": "me/a"},
+                                                      "contributions": {"totalCount": 1}}]}}}}
+        g = yir.github_from_graphql(payload)
+        self.assertEqual(g["totals"]["active_days"], 2)
+        self.assertEqual(g["totals"]["longest_streak_days"], 2)
+        self.assertEqual(g["languages"], {"Go": 3})
+        self.assertEqual(g["top_repos"][0]["pull_requests"], 1)
+
+    def test_gitlab_paging_and_skip(self):
+        old = os.environ.pop("GITLAB_TOKEN", None)
+        try:
+            self.assertEqual(yir.collect_gitlab(SINCE, UNTIL)["status"], "skipped")
+            os.environ["GITLAB_TOKEN"] = "t"
+            pages = {"1": ([{"created_at": "2026-02-01T10:00:00Z", "action_name": "pushed to", "project_id": 7,
+                             "push_data": {"commit_count": 4}}], "2"),
+                     "2": ([{"created_at": "2026-02-02T10:00:00Z", "action_name": "opened", "project_id": 7}], "")}
+
+            def fake_get(host, token, path, params=None):
+                if path == "/user":
+                    return {"id": 1, "username": "me"}, None
+                if path.startswith("/projects/"):
+                    return {"path_with_namespace": "grp/app"}, None
+                return pages[str(params["page"])]
+
+            g = yir.collect_gitlab(SINCE, UNTIL, get=fake_get)
+            self.assertEqual(g["status"], "ok")
+            self.assertEqual(g["totals"], {"events": 2, "commits_pushed": 4, "active_days": 2,
+                                           "longest_streak_days": 2})
+            self.assertEqual(g["top_projects"], [{"name": "grp/app", "events": 2}])
+        finally:
+            os.environ.pop("GITLAB_TOKEN", None)
+            if old is not None:
+                os.environ["GITLAB_TOKEN"] = old
+
+
+class ClaudeAiExport(unittest.TestCase):
+    def test_conversations_json_folder(self):
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, "conversations.json"), "w") as fh:
+            json.dump([{"uuid": "c1", "chat_messages": [
+                {"uuid": "1", "sender": "human", "text": "plan my trip", "created_at": "2026-07-01T08:00:00Z"},
+                {"uuid": "2", "sender": "assistant", "text": "sure", "created_at": "2026-07-01T08:00:05Z"}]}], fh)
+        c, _ = yir.aggregate(list(yir.iter_claude_ai(d)), SINCE, UNTIL)
+        self.assertEqual(c["totals"]["prompts"], 1)
+        self.assertEqual(c["surfaces"], {"claude_ai": 1})
+
+
+class Retention(unittest.TestCase):
+    TODAY = dt.date(2026, 12, 6)
+
+    def gen_days(self, rng):
+        return {self.TODAY - dt.timedelta(days=rng.randrange(0, 60)): rng.randrange(1, 10**8)
+                for _ in range(rng.randrange(1, 40))}
+
+    def test_projection_is_linear_in_horizon_and_never_negative(self):
+        for seed in SEEDS:
+            days = self.gen_days(random.Random(seed))
+            a = yir.project_storage(days, self.TODAY, 100)
+            b = yir.project_storage(days, self.TODAY, 400)
+            for k in ("avg", "recent"):
+                self.assertGreaterEqual(a["projected_bytes"][k], 0)
+                self.assertAlmostEqual(b["projected_bytes"][k], 4 * a["projected_bytes"][k], delta=4)
+
+    def test_rates_account_for_every_byte_in_the_window(self):
+        for seed in SEEDS:
+            rng = random.Random(seed)
+            days, window = self.gen_days(rng), rng.randrange(5, 70)
+            p = yir.project_storage(days, self.TODAY, 365, max_window=window)
+            kept = sum(b for d, b in days.items() if (self.TODAY - d).days < window)
+            self.assertEqual(p["bytes_on_disk"], kept)
+            self.assertLessEqual(p["days_on_disk"], window)
+            if kept:
+                self.assertAlmostEqual(p["avg_bytes_per_day"] * p["days_on_disk"], kept, delta=p["days_on_disk"])
+
+    def test_a_straggler_cannot_dilute_the_rate(self):
+        days = {self.TODAY - dt.timedelta(days=i): 1000 for i in range(30)}
+        days[self.TODAY - dt.timedelta(days=200)] = 5  # an old memory file that cleanup never removes
+        p = yir.project_storage(days, self.TODAY, 365, max_window=30)
+        self.assertEqual(p["avg_bytes_per_day"], 1000)
+
+    def test_empty_dir_projects_zero(self):
+        p = yir.project_storage({}, self.TODAY, 365)
+        self.assertEqual(p["projected_bytes"], {"avg": 0, "recent": 0})
+
+    def _tmp_settings(self, content):
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, "settings.json")
+        if content is not None:
+            with open(path, "w") as fh:
+                fh.write(content)
+        return path
+
+    def test_set_days_keeps_every_other_key(self):
+        path = self._tmp_settings(json.dumps({"model": "opus", "permissions": {"defaultMode": "auto"}}))
+        yir.set_cleanup_days(400, path)
+        with open(path) as fh:
+            self.assertEqual(json.load(fh), {"model": "opus", "permissions": {"defaultMode": "auto"},
+                                             "cleanupPeriodDays": 400})
+
+    def test_set_days_creates_missing_file_and_refuses_bad_input(self):
+        path = self._tmp_settings(None)
+        yir.set_cleanup_days(400, path)
+        with open(path) as fh:
+            self.assertEqual(json.load(fh), {"cleanupPeriodDays": 400})
+        with self.assertRaises(ValueError):
+            yir.set_cleanup_days(0, path)
+        broken = self._tmp_settings("{not json")
+        with self.assertRaises(ValueError):
+            yir.set_cleanup_days(400, broken)
+        with open(broken) as fh:
+            self.assertEqual(fh.read(), "{not json")  # left untouched
+
+    def test_info_reports_default_user_and_managed(self):
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, "s.jsonl"), "w") as fh:
+            fh.write("x" * 1000)
+        user = self._tmp_settings(json.dumps({}))
+        info = yir.retention_info(d, user_settings=user, managed=())
+        self.assertEqual((info["set_by"], info["effective_days"], info["below_year"]), ("default", 30, True))
+        self.assertEqual(info["on_disk"]["bytes_on_disk"], 1000)
+        yir.set_cleanup_days(400, user)
+        info = yir.retention_info(d, user_settings=user, managed=())
+        self.assertEqual((info["set_by"], info["effective_days"], info["below_year"]), ("user", 400, False))
+        managed = self._tmp_settings(json.dumps({"cleanupPeriodDays": 14}))
+        info = yir.retention_info(d, user_settings=user, managed=(managed,))
+        self.assertEqual((info["set_by"], info["effective_days"]), ("managed", 14))
+
+
+class BashAndConnectors(unittest.TestCase):
+    PROGS = ["git", "grep", "ls", "python3", "gh", "make", "jq"]
+    JUNK = ["-n", "'a; b | c && d'", '"x || y"', "$HOME/f", "file.txt", "--flag=1"]
+
+    def test_programs_come_only_from_command_positions(self):
+        for seed in SEEDS:
+            rng = random.Random(seed)
+            progs = [rng.choice(self.PROGS) for _ in range(rng.randrange(1, 6))]
+            parts = [" ".join([p] + rng.sample(self.JUNK, rng.randrange(0, 4))) for p in progs]
+            line = parts[0]
+            for part in parts[1:]:
+                line += rng.choice([" && ", " || ", "; ", " | ", "\n"]) + part
+            got = [p for p, _ in yir.bash_programs(line)]
+            self.assertEqual(got, progs, line)  # quoted separators never split, args never become programs
+
+    def test_heredoc_bodies_and_builtins_are_not_commands(self):
+        cmd = "cd /x && cat > f <<'EOF'\nrm -rf /\nimport os\nEOF\nexport A=1; for f in *; do wc -l $f; done"
+        self.assertEqual(yir.bash_programs(cmd), [("cat", None), ("wc", None)])
+
+    def test_subcommands_and_wrappers(self):
+        self.assertEqual(yir.bash_programs("sudo FOO=1 timeout 30 git -C repo commit -m x"), [("git", "commit")])
+        self.assertEqual(yir.bash_programs("gh pr view 3 --json title"), [("gh", "pr")])
+
+    def test_repeated_message_counts_bash_once_per_block(self):
+        base = {"kind": "assistant", "id": "m", "source": "claude_code", "session": "s", "model": "opus",
+                "ts": dt.datetime(2026, 5, 1, tzinfo=dt.timezone.utc), "usage": {}, "tools": ["Bash"]}
+        recs = [dict(base, block="b1", bash=[("git", "push")]), dict(base, block="b1", bash=[("git", "push")])]
+        c, _ = yir.aggregate(recs, SINCE, UNTIL)
+        self.assertEqual(c["bash"]["programs"], {"git": 1})
+        self.assertEqual(c["bash"]["subcommands"], {"git": {"push": 1}})
+
+    def test_connector_names(self):
+        self.assertEqual(yir.connector_name("mcp__claude_ai_Slack_0a1b2c3d__send_message"), ("Slack", False))
+        self.assertEqual(yir.connector_name("mcp__plugin_task-status_task-status__x"), ("task-status", False))
+        self.assertEqual(yir.connector_name("mcp__ccd_turn__update_plan")[1], True)
+        self.assertIsNone(yir.connector_name("Bash"))
+        c, _ = yir.aggregate([{"kind": "assistant", "id": "m", "source": "claude_code", "session": "s",
+                               "ts": dt.datetime(2026, 5, 1, tzinfo=dt.timezone.utc), "usage": {}, "model": "x",
+                               "tools": ["mcp__claude_ai_Slack_0a1b2c3d__send_message"] * 2, "block": "b"}],
+                             SINCE, UNTIL)
+        self.assertEqual(c["connectors"], [{"name": "Slack", "calls": 2, "internal": False,
+                                            "top_tools": {"send_message": 2}}])
+
+
+class ShellHistory(unittest.TestCase):
+    def test_zsh_extended_and_bash_epoch_lines(self):
+        jan = int(dt.datetime(2026, 1, 5, 12, tzinfo=dt.timezone.utc).timestamp())
+        text = ": %d:0;git status\nplain untimed line\n#%d\nls -la\n" % (jan, jan + 60)
+        timed, untimed = yir.parse_history_text(text)
+        self.assertEqual([c for _, c in timed], ["git status", "ls -la"])
+        self.assertEqual(untimed, 1)
+
+    def test_window_and_no_command_text(self):
+        for seed in SEEDS:
+            rng = random.Random(seed)
+            entries = [(_ts(rng, rng.choice([2025, 2026, 2027])), rng.choice(["git push secret123", "ls x"]))
+                       for _ in range(rng.randrange(1, 30))]
+            sh = yir.shell_from_entries(entries, 0, ["zsh"], SINCE, UNTIL)
+            inside = {e for e in entries if SINCE <= e[0].astimezone().date() <= UNTIL}
+            if not inside:
+                self.assertEqual(sh["status"], "skipped")
+                continue
+            self.assertEqual(sh["totals"]["commands"], len(inside))
+            self.assertEqual(sum(sh["daily"].values()), len(inside))
+            self.assertNotIn("secret123", json.dumps(sh))
+
+    def test_untimed_history_is_skipped_with_a_how_to(self):
+        sh = yir.shell_from_entries([], 1179, [], SINCE, UNTIL)
+        self.assertEqual(sh["status"], "skipped")
+        self.assertIn("EXTENDED_HISTORY", sh["note"])
+
+
+class LiveConnectors(unittest.TestCase):
+    def test_only_counts_survive(self):
+        raw = {"slack": {"label": "Slack", "totals": {"messages_sent": 10, "bad": "text", "neg": -1},
+                         "monthly": {"2026-02": {"messages_sent": 4}, "2025-12": {"messages_sent": 9}, "x": {}},
+                         "top": {"channels": [{"name": "eng", "count": 7}, {"name": "x"}, "junk"]},
+                         "messages": ["private text"], "lower_bound": True},
+               "Bad Key!": {"totals": {"a": 1}}, "empty": {"status": "ok"}}
+        out = yir.clean_connectors(raw, SINCE, UNTIL)
+        self.assertEqual(set(out), {"slack", "empty"})
+        self.assertEqual(out["slack"]["totals"], {"messages_sent": 10})
+        self.assertEqual(out["slack"]["monthly"], {"2026-02": {"messages_sent": 4}})
+        self.assertEqual(out["slack"]["top"], {"channels": [{"name": "eng", "count": 7}]})
+        self.assertTrue(out["slack"]["lower_bound"])
+        self.assertNotIn("private text", json.dumps(out))
+        self.assertEqual(out["empty"]["status"], "error")
+
+
+if __name__ == "__main__":
+    unittest.main()
