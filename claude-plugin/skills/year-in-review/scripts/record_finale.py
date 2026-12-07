@@ -23,6 +23,12 @@ import subprocess
 import sys
 
 
+def frame_times(duration, fps):
+    """The ms to seek for each frame: round(duration*fps) frames (at least one), the last one at duration."""
+    n = max(1, int(round(duration / 1000 * fps)))
+    return [duration if i == n - 1 else i * 1000 / fps for i in range(n)]
+
+
 def check_purity(page, duration, samples=8):
     """Seek sample points in order, then again in a scrambled order with random seeks between; a pure seek()
     renders identical pixels both times. Returns the ms values whose frames differ."""
@@ -38,7 +44,7 @@ def check_purity(page, duration, samples=8):
     rng.shuffle(order)
     bad = []
     for ms in order:
-        shot(rng.randrange(0, int(duration)))
+        shot(rng.randrange(0, int(duration) + 1))
         if shot(ms) != first[ms]:
             bad.append(ms)
     return sorted(bad)
@@ -77,7 +83,8 @@ def main():
         page.evaluate("document.fonts.ready")
         page.wait_for_function("window.finale && typeof window.finale.seek === 'function'", timeout=15000)
         duration = page.evaluate("window.finale.duration")
-        frames = int(round(duration / 1000 * args.fps))
+        times = frame_times(duration, args.fps)
+        frames = len(times)
         if not args.no_check:
             impure = check_purity(page, duration)
             if impure:
@@ -93,8 +100,8 @@ def main():
              "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-movflags", "+faststart", args.out],
             stdin=subprocess.PIPE)
         try:
-            for i in range(frames + 1):
-                page.evaluate("ms => window.finale.seek(ms)", min(i * 1000 / args.fps, duration))
+            for i, ms in enumerate(times):
+                page.evaluate("ms => window.finale.seek(ms)", ms)
                 ff.stdin.write(page.screenshot(type="png"))
                 if i % (args.fps * 5) == 0:
                     print("record_finale: frame %d/%d" % (i, frames), file=sys.stderr)

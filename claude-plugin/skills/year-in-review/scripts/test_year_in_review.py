@@ -470,5 +470,154 @@ class LiveConnectors(unittest.TestCase):
         self.assertEqual(out["empty"]["status"], "error")
 
 
+class ReviewRegressions(unittest.TestCase):
+    """One test per Finding from the second-opinion review of the first commit."""
+
+    def test_gitlab_margin_events_outside_the_year_are_dropped(self):
+        evs = [{"created_at": "2025-12-30T12:00:00Z", "action_name": "opened"},
+               {"created_at": "2026-06-01T12:00:00Z", "action_name": "opened"},
+               {"created_at": "2027-01-02T12:00:00Z", "action_name": "opened"}]
+        g = yir.gitlab_from_events({"username": "me"}, evs, {}, "https://gitlab.com", SINCE, UNTIL)
+        self.assertEqual(g["totals"]["events"], 1)
+        self.assertEqual(list(g["daily"]), ["2026-06-01"])
+
+    def test_github_error_payload_is_an_error_source_not_a_crash(self):
+        class R:
+            returncode, stdout, stderr = 0, '{"errors":[{"message":"rate limited"}]}', ""
+        real = yir.subprocess.run
+        yir.subprocess.run = lambda *a, **k: R()
+        try:
+            g = yir.collect_github(SINCE, UNTIL)
+        finally:
+            yir.subprocess.run = real
+        self.assertEqual(g["status"], "error")
+
+    def _collect(self, *extra):
+        empty = tempfile.mkdtemp()
+        out = os.path.join(tempfile.mkdtemp(), "stats.json")
+        yir.main(["collect", "--year", "2026", "--out", out, "--claude-dir", empty, "--cowork-dir", empty,
+                  "--skip", "github", "--skip", "gitlab", "--skip", "shell"] + list(extra))
+        with open(out) as fh:
+            return json.load(fh)
+
+    def test_bad_connectors_file_still_writes_stats(self):
+        st = self._collect("--connectors", "/nonexistent/connectors.json")
+        self.assertEqual(st["sources"]["live"]["status"], "error")
+        bad = os.path.join(tempfile.mkdtemp(), "c.json")
+        with open(bad, "w") as fh:
+            fh.write("{nope")
+        self.assertEqual(self._collect("--connectors", bad)["sources"]["live"]["status"], "error")
+
+    def test_absurd_timestamp_skips_one_line_not_the_source(self):
+        self.assertIsNone(yir.parse_ts(9999999999999999999))
+        self.assertIsNone(yir.parse_ts(-1e20))
+        self.assertIsNotNone(yir.parse_ts(1780000000000))
+
+    def test_same_second_repeats_both_count(self):
+        ts = dt.datetime(2026, 3, 3, 12, tzinfo=dt.timezone.utc)
+        sh = yir.shell_from_entries([(ts, "ls"), (ts, "ls")], 0, ["zsh"], SINCE, UNTIL)
+        self.assertEqual(sh["totals"]["commands"], 2)
+        self.assertEqual(sh["programs"], {"ls": 2})
+
+    def test_timeout_with_options_finds_the_real_program(self):
+        for cmd in ("timeout --signal=KILL 10 git push", "timeout -s KILL 5m git push",
+                    "timeout -k 5 --preserve-status 30 git push", "timeout 30 git push"):
+            self.assertEqual(yir.bash_programs(cmd), [("git", "push")], cmd)
+        self.assertEqual(yir.bash_programs("10"), [])
+
+    def test_connector_text_is_scrubbed(self):
+        out = yir.clean_connectors({"gmail": {"label": "Gmail", "totals": {"sent": 1},
+                                              "note": "counted for someone@example.com ghp_" + "x9" * 18,
+                                              "top": {"labels": [{"name": "boss@corp.com", "count": 3}]}}},
+                                   SINCE, UNTIL)
+        text = json.dumps(out)
+        self.assertNotIn("example.com", text)
+        self.assertNotIn("corp.com", text)
+        self.assertNotIn("ghp_", text)
+
+
+class ReviewRegressionsRound2(unittest.TestCase):
+    def test_wrongly_typed_connectors_never_crash_and_keys_are_safe(self):
+        raw = {"x": {"totals": [1, 2], "monthly": ["2026-01"], "top": ["a"]},
+               "y": {"totals": {"boss@corp.com": 3, "sent": 2}, "top": {"me@x.io": [{"name": "a", "count": 1}]}}}
+        out = yir.clean_connectors(raw, SINCE, UNTIL)
+        self.assertEqual(out["x"]["status"], "error")
+        self.assertEqual(out["y"]["totals"], {"sent": 2})
+        self.assertEqual(out["y"]["top"], {})
+        self.assertNotIn("@", json.dumps(out))
+
+    def test_atuin_without_in_window_rows_falls_back_to_history_files(self):
+        d = tempfile.mkdtemp()
+        import sqlite3
+        db = os.path.join(d, "history.db")
+        con = sqlite3.connect(db)
+        con.execute("create table history (timestamp integer, command text)")
+        con.execute("insert into history values (?, 'ls')", (int(dt.datetime(2025, 6, 1).timestamp() * 1e9),))
+        con.commit()
+        con.close()
+        hist = os.path.join(d, "zsh_history")
+        with open(hist, "w") as fh:
+            fh.write(": %d:0;git push\n" % int(dt.datetime(2026, 6, 1, 12).timestamp()))
+        sh = yir.collect_shell(SINCE, UNTIL, files=(hist,), atuin=db)
+        self.assertEqual(sh["programs"], {"git": 1})
+
+    def test_recorder_frame_schedule(self):
+        spec = importlib.util.spec_from_file_location("rf", os.path.join(HERE, "record_finale.py"))
+        rf = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rf)
+        for seed in SEEDS:
+            rng = random.Random(seed)
+            dur, fps = rng.choice([0, 10, 999, 26000, 28000, rng.randrange(1, 60000)]), rng.choice([1, 2, 24, 30, 60])
+            t = rf.frame_times(dur, fps)
+            self.assertEqual(len(t), max(1, round(dur / 1000 * fps)))
+            self.assertEqual(t[-1], dur)
+            self.assertEqual(t, sorted(t))
+            self.assertTrue(all(0 <= x <= dur for x in t))
+
+
+class ReviewRegressionsRound3(unittest.TestCase):
+    def test_misbehaving_forge_is_an_error_source(self):
+        real = yir.collect_gitlab
+        yir.collect_gitlab = lambda since, until: int("many")
+        empty, out = tempfile.mkdtemp(), os.path.join(tempfile.mkdtemp(), "stats.json")
+        try:
+            yir.main(["collect", "--year", "2026", "--out", out, "--claude-dir", empty, "--cowork-dir", empty,
+                      "--skip", "github", "--skip", "shell"])
+            with open(out) as fh:
+                st = json.load(fh)
+        finally:
+            yir.collect_gitlab = real
+        self.assertEqual(st["sources"]["gitlab"]["status"], "error")
+
+    _collect = ReviewRegressions._collect
+
+    def test_history_older_than_atuin_still_counts(self):
+        import sqlite3
+        d = tempfile.mkdtemp()
+        db = os.path.join(d, "history.db")
+        con = sqlite3.connect(db)
+        con.execute("create table history (timestamp integer, command text)")
+        con.execute("insert into history values (?, 'ls')", (int(dt.datetime(2026, 6, 1, 12).timestamp() * 1e9),))
+        con.commit()
+        con.close()
+        hist = os.path.join(d, "zsh_history")
+        with open(hist, "w") as fh:  # one entry before atuin (counts), one after (atuin already has it)
+            fh.write(": %d:0;git push\n: %d:0;ls\n" % (int(dt.datetime(2026, 1, 10, 12).timestamp()),
+                                                     int(dt.datetime(2026, 6, 1, 12).timestamp())))
+        sh = yir.collect_shell(SINCE, UNTIL, files=(hist,), atuin=db)
+        self.assertEqual(sh["programs"], {"ls": 1, "git": 1})
+
+    def test_connectors_shape_edges(self):
+        bad = os.path.join(tempfile.mkdtemp(), "c.json")
+        with open(bad, "w") as fh:
+            fh.write("[]")
+        self.assertEqual(self._collect("--connectors", bad)["sources"]["live"]["status"], "error")
+        out = yir.clean_connectors({"s": {"totals": {"MessagesSent": 5}, "top": {"Channels": [{"name": "a", "count": 1}]},
+                                          "monthly": {"2026-01": ["x"], "2026-02": {"MessagesSent": 2}}}}, SINCE, UNTIL)
+        self.assertEqual(out["s"]["totals"], {"messagessent": 5})
+        self.assertEqual(list(out["s"]["top"]), ["channels"])
+        self.assertEqual(out["s"]["monthly"], {"2026-02": {"messagessent": 2}})
+
+
 if __name__ == "__main__":
     unittest.main()

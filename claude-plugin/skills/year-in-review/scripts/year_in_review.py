@@ -61,7 +61,10 @@ def parse_ts(value):
     if value is None:
         return None
     if isinstance(value, (int, float)):
-        return dt.datetime.fromtimestamp(value / 1000 if value > 1e11 else value, tz=dt.timezone.utc)
+        try:  # one absurd epoch value skips its line, never the whole Source
+            return dt.datetime.fromtimestamp(value / 1000 if value > 1e11 else value, tz=dt.timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
     try:
         return dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
@@ -178,15 +181,20 @@ def bash_programs(cmd):
     for seg in _segments(_strip_heredocs(cmd or "")):
         toks = seg.replace("(", " ").replace(")", " ").split()
         i = 0
-        while i < len(toks) and (toks[i] in _KEYWORDS or toks[i] in _WRAPPERS or re.match(r"^\w+=", toks[i])
-                                 or (i and toks[i - 1] in ("timeout", "gtimeout"))):
-            i += 1
-        if i < len(toks) and toks[i] in ("timeout", "gtimeout"):
-            i += 2
+        while i < len(toks):
+            if toks[i] in _KEYWORDS or toks[i] in _WRAPPERS or re.match(r"^\w+=", toks[i]):
+                i += 1
+            elif toks[i] in ("timeout", "gtimeout"):  # timeout [OPTIONS] DURATION COMMAND
+                i += 1
+                while i < len(toks) and toks[i].startswith("-"):
+                    i += 2 if toks[i] in ("-s", "-k", "--signal", "--kill-after") else 1
+                i += 1
+            else:
+                break
         if i >= len(toks) or toks[i] in _NOT_COMMANDS:
             continue
         prog = os.path.basename(toks[i].strip("'\""))
-        if not _PROG_RE.match(prog):
+        if not _PROG_RE.match(prog) or re.match(r"^[\d.]+[smhd]?$", prog):
             continue
         sub = None
         if prog in _SUBCOMMANDS:
@@ -712,14 +720,17 @@ def collect_shell(since, until, files=HISTORY_FILES, atuin=ATUIN_DB):
             used.append("atuin")
         except Exception as e:  # noqa: BLE001
             log("shell: atuin unreadable: %s" % e)
+    # atuin records (and imports) shell history itself: history files only add entries outside the span atuin covers
+    span = (min(ts for ts, _ in entries), max(ts for ts, _ in entries)) if entries else None
     for f in files:
         try:
             with open(os.path.expanduser(f), "rb") as fh:
                 t, u = parse_history_text(fh.read().decode("utf-8", errors="replace"))
         except OSError:
             continue
+        t = [e for e in t if span is None or not (span[0] <= e[0] <= span[1])]
         entries += t
-        untimed += u
+        untimed += u if span is None else 0
         if t:
             used.append(os.path.basename(f))
     return shell_from_entries(entries, untimed, used, since, until)
@@ -727,19 +738,19 @@ def collect_shell(since, until, files=HISTORY_FILES, atuin=ATUIN_DB):
 
 def shell_from_entries(entries, untimed, used, since, until):
     """Pure: timestamped history entries -> the shell section (program counts only, never command text)."""
-    seen, daily, hours, programs, subs = set(), Counter(), [0] * 24, Counter(), defaultdict(Counter)
+    count, daily, hours, programs, subs = 0, Counter(), [0] * 24, Counter(), defaultdict(Counter)
     for ts, cmd in entries:
         lt = ts.astimezone()
-        if not (since <= lt.date() <= until) or (ts, cmd) in seen:
+        if not (since <= lt.date() <= until):  # every entry counts: two runs in one second are two commands
             continue
-        seen.add((ts, cmd))
+        count += 1
         daily[lt.date().isoformat()] += 1
         hours[lt.hour] += 1
         for prog, sub in bash_programs(cmd):
             programs[prog] += 1
             if sub:
                 subs[prog][sub] += 1
-    if not seen:
+    if not count:
         note = ("history has %d lines but no timestamps; turn them on (zsh: `setopt EXTENDED_HISTORY`; bash: "
                 "`HISTTIMEFORMAT='%%F %%T '`; or use atuin) so next year's review can count it" % untimed
                 if untimed else "no timestamped shell history in the Review Year")
@@ -747,7 +758,7 @@ def shell_from_entries(entries, untimed, used, since, until):
     active = sorted(daily)
     return {"status": "ok", "from": used,
             "coverage": {"first": active[0], "last": active[-1], "active_days": len(active)},
-            "totals": {"commands": len(seen), "active_days": len(active),
+            "totals": {"commands": count, "active_days": len(active),
                        "longest_streak_days": _streak([dt.date.fromisoformat(d) for d in active])},
             "untimed_lines_ignored": untimed,
             "daily": dict(sorted(daily.items())), "hour_of_day": hours,
@@ -762,6 +773,14 @@ def _num(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0
 
 
+_METRIC_RE = re.compile(r"^[a-z0-9][a-z0-9_ -]{0,39}$")
+
+
+def _counts(d):
+    return {k.lower(): n for k, n in d.items() if isinstance(k, str) and _METRIC_RE.match(k.lower()) and _num(n)} \
+        if isinstance(d, dict) else {}
+
+
 def clean_connectors(raw, since, until):
     """Keep only the documented, count-only shape of connectors.json; drop anything else (text, ids, junk)."""
     out = {}
@@ -772,20 +791,22 @@ def clean_connectors(raw, since, until):
         if not isinstance(key, str) or not re.match(r"^[a-z0-9_-]{1,40}$", key) or not isinstance(v, dict):
             continue
         status = v.get("status") if v.get("status") in ("ok", "skipped", "error") else "ok"
-        e = {"label": str(v.get("label") or key)[:40], "status": status}
+        e = {"label": scrub(str(v.get("label") or key), 40), "status": status}
         if isinstance(v.get("note"), str):
-            e["note"] = v["note"][:200]
+            e["note"] = scrub(v["note"], 200)
         e["lower_bound"] = bool(v.get("lower_bound"))
-        e["totals"] = {str(k)[:40]: n for k, n in (v.get("totals") or {}).items() if _num(n)}
+        e["totals"] = _counts(v.get("totals"))
         monthly = {}
-        for m, row in (v.get("monthly") or {}).items():
-            if isinstance(m, str) and re.match(r"^\d{4}-\d{2}$", m) and lo <= m <= hi and isinstance(row, dict):
-                monthly[m] = {str(k)[:40]: n for k, n in row.items() if _num(n)}
+        months_in = v.get("monthly") if isinstance(v.get("monthly"), dict) else {}
+        for m, row in months_in.items():
+            if isinstance(m, str) and re.match(r"^\d{4}-\d{2}$", m) and lo <= m <= hi and _counts(row):
+                monthly[m] = _counts(row)
         e["monthly"] = dict(sorted(monthly.items()))
         top = {}
-        for list_name, items in (v.get("top") or {}).items():
-            if isinstance(items, list):
-                top[str(list_name)[:40]] = [{"name": str(i["name"])[:60], "count": i["count"]} for i in items[:15]
+        top_in = v.get("top") if isinstance(v.get("top"), dict) else {}
+        for list_name, items in top_in.items():
+            if isinstance(list_name, str) and _METRIC_RE.match(list_name.lower()) and isinstance(items, list):
+                top[list_name.lower()] = [{"name": scrub(str(i["name"]), 60), "count": i["count"]} for i in items[:15]
                                             if isinstance(i, dict) and "name" in i and _num(i.get("count"))]
         e["top"] = top
         if status == "ok" and not e["totals"]:
@@ -826,7 +847,10 @@ def collect_github(since, until):
         return {"status": "skipped", "note": "gh unavailable: %s" % e}
     if res.returncode != 0:
         return {"status": "error", "note": res.stderr.strip()[:300]}
-    return github_from_graphql(json.loads(res.stdout))
+    try:
+        return github_from_graphql(json.loads(res.stdout))
+    except (ValueError, KeyError, TypeError, AttributeError) as e:  # rate limit or error payload: skip the Source, not the run
+        return {"status": "error", "note": "unexpected GraphQL reply (%s: %s)" % (type(e).__name__, str(e)[:120])}
 
 
 def github_from_graphql(payload):
@@ -902,14 +926,14 @@ def collect_gitlab(since, until, get=_gitlab_get):
                 names[pid] = "project-%d" % pid
     except Exception as e:  # noqa: BLE001 - any API failure skips the Source, never the run
         return {"status": "error", "note": "%s: %s" % (type(e).__name__, str(e)[:200])}
-    return gitlab_from_events(user, events, names, host)
+    return gitlab_from_events(user, events, names, host, since, until)
 
 
-def gitlab_from_events(user, events, names, host):
+def gitlab_from_events(user, events, names, host, since, until):
     daily, actions, projects, pushes = Counter(), Counter(), Counter(), 0
     for e in events:
         ts = parse_ts(e.get("created_at"))
-        if ts is None:
+        if ts is None or not (since <= local_date(ts) <= until):  # the fetch has a day of margin either side
             continue
         daily[local_date(ts).isoformat()] += 1
         actions[e.get("action_name") or "unknown"] += 1
@@ -976,14 +1000,24 @@ def collect(args):
     log("shell: %s" % shell["status"])
     live = {}
     if args.connectors:
-        with open(os.path.expanduser(args.connectors), encoding="utf-8") as fh:
-            live = clean_connectors(json.load(fh), since, until)
+        try:
+            with open(os.path.expanduser(args.connectors), encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if not isinstance(raw, dict):
+                raise ValueError("connectors file must be a JSON object keyed by connector")
+            live = clean_connectors(raw, since, until)
+        except (OSError, ValueError) as e:
+            sources["live"] = {"status": "error", "note": "%s: %s" % (type(e).__name__, str(e)[:160])}
+            log("live connectors: %s" % sources["live"]["note"])
         for k, v in live.items():
             sources["live:" + k] = {kk: v[kk] for kk in ("status", "note") if kk in v}
         log("live connectors: %s" % (", ".join("%s=%s" % (k, v["status"]) for k, v in live.items()) or "none"))
     forges = {}
-    forges["github"] = {"status": "skipped", "note": "--skip"} if "github" in skip else collect_github(since, until)
-    forges["gitlab"] = {"status": "skipped", "note": "--skip"} if "gitlab" in skip else collect_gitlab(since, until)
+    for name, fn in (("github", collect_github), ("gitlab", collect_gitlab)):
+        try:  # a forge that misbehaves becomes an error Source; it never costs the run
+            forges[name] = {"status": "skipped", "note": "--skip"} if name in skip else fn(since, until)
+        except Exception as e:  # noqa: BLE001
+            forges[name] = {"status": "error", "note": "%s: %s" % (type(e).__name__, str(e)[:160])}
     for name, f in forges.items():
         sources[name] = {k: f[k] for k in ("status", "coverage", "note") if k in f}
         log("%s: %s" % (name, f["status"]))
