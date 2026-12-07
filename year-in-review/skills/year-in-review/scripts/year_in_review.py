@@ -1119,7 +1119,7 @@ def project_storage(day_bytes, today, horizon_days, recent_days=RECENT_DAYS, max
     avg uses every day since the oldest file, but never more than max_window days (the retention period: a
     straggler older than that can't stretch the window and dilute the rate); recent uses the last recent_days
     only. Usage tends to grow, so the two together give an honest range."""
-    if max_window:
+    if max_window is not None:  # 0 keeps nothing
         day_bytes = {d: b for d, b in day_bytes.items() if (today - d).days < max_window}
     total = sum(day_bytes.values())
     if not day_bytes or total == 0:
@@ -1173,7 +1173,7 @@ def retention_info(claude_dir, today=None, target_days=SUGGESTED_DAYS, user_sett
                 st = os.stat(os.path.join(dirpath, f))
             except OSError:
                 continue
-            day = dt.date.fromtimestamp(st.st_mtime)
+            day = min(dt.date.fromtimestamp(st.st_mtime), today)  # a future mtime (restore, skew) is on disk today
             day_bytes[day] += st.st_size
             if f.endswith(".jsonl"):
                 oldest_transcript = min(day, oldest_transcript or day)
@@ -1183,7 +1183,7 @@ def retention_info(claude_dir, today=None, target_days=SUGGESTED_DAYS, user_sett
     window = effective if effective is not None else DEFAULT_CLEANUP_DAYS
     # the rate is measured over the span transcripts actually cover: small files that outlive pruning (aliases,
     # notes) would otherwise stretch it to the retention period, which may just have been raised
-    span = min(window, max(1, (today - oldest_transcript).days + 1)) if oldest_transcript else window
+    span = min(window, (today - oldest_transcript).days + 1) if oldest_transcript else 0  # no transcripts: no rate
     proj = project_storage(day_bytes, today, target_days, max_window=span)
     year = project_storage(day_bytes, today, 365, max_window=span)
     try:

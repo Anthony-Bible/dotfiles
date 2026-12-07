@@ -1,6 +1,6 @@
 """Contract and property tests for year_in_review.py.
 
-  python3 -m unittest discover -s claude-plugin/skills/year-in-review/scripts
+  python3 -m unittest discover -s year-in-review/skills/year-in-review/scripts
 """
 import datetime as dt
 import importlib.util
@@ -176,7 +176,7 @@ class Scrub(unittest.TestCase):
         self.assertLessEqual(len(out), yir.HIGHLIGHT_MAX)
 
     def test_ordinary_paths_survive(self):
-        self.assertIn("claude-plugin/skills/year-in-review/scripts", yir.scrub("edit claude-plugin/skills/year-in-review/scripts"))
+        self.assertIn("year-in-review/skills/year-in-review/scripts", yir.scrub("edit year-in-review/skills/year-in-review/scripts"))
 
 
 class ClaudeCodeParser(unittest.TestCase):
@@ -761,17 +761,35 @@ class RetentionSpan(unittest.TestCase):
         root, cfg = tempfile.mkdtemp(), tempfile.mkdtemp()
         settings = os.path.join(cfg, "settings.json")
         today = dt.date(2026, 12, 7)
-        info = yir.retention_info(root, today=today, user_settings=settings, managed=())  # fresh install
+        notes = os.path.join(root, "p", ".session-aliases")
+        os.makedirs(os.path.dirname(notes))
+        with open(notes, "wb") as fh:
+            fh.write(b"x" * 50)
+        info = yir.retention_info(root, today=today, user_settings=settings, managed=())  # no transcripts yet
         self.assertEqual(info["on_disk"]["bytes_on_disk"], 0)
+        self.assertEqual(info["projected_suggested_bytes"], {"avg": 0, "recent": 0})
         path = os.path.join(root, "p", "s.jsonl")
-        os.makedirs(os.path.dirname(path))
         with open(path, "wb") as fh:
             fh.write(b"x" * 500)
         t = dt.datetime(2027, 1, 1, 12).timestamp()  # restored with a future mtime
         os.utime(path, (t, t))
         info = yir.retention_info(root, today=today, user_settings=settings, managed=())
-        self.assertGreaterEqual(info["avg_bytes_per_day"], 0)
-        self.assertIn("summary", info)
+        self.assertEqual(info["on_disk"]["days_on_disk"], 1)  # counted as today's bytes, nothing invented
+        self.assertEqual(info["on_disk"]["bytes_on_disk"], 550)
+
+    def test_zero_retention_projects_nothing(self):
+        root, cfg = tempfile.mkdtemp(), tempfile.mkdtemp()
+        settings = os.path.join(cfg, "settings.json")
+        with open(settings, "w") as fh:
+            json.dump({"cleanupPeriodDays": 0}, fh)
+        path = os.path.join(root, "p", "s.jsonl")
+        os.makedirs(os.path.dirname(path))
+        with open(path, "wb") as fh:
+            fh.write(b"x" * 500)
+        t = dt.datetime(2026, 9, 1, 12).timestamp()
+        os.utime(path, (t, t))
+        info = yir.retention_info(root, today=dt.date(2026, 12, 7), user_settings=settings, managed=())
+        self.assertEqual(info["projected_suggested_bytes"], {"avg": 0, "recent": 0})
 
 
 if __name__ == "__main__":
