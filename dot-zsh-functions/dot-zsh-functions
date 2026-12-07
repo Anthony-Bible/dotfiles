@@ -5,6 +5,9 @@
 # or set a custom format using the strftime function format specifications,
 # see 'man strftime' for details.
 HIST_STAMPS="mm/dd/yyyy"
+setopt EXTENDED_HISTORY HIST_FCNTL_LOCK
+HISTSIZE=1000000
+SAVEHIST=1000000
 alias k=kubectl
 export EDITOR="nvim"
 export VISUAL="nvim"
