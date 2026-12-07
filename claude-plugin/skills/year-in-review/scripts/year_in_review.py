@@ -1047,6 +1047,7 @@ def collect(args):
                 raise ValueError("no entry matched the connectors.json shape (lowercase keys, objects of counts)")
         except OSError as e:  # the path stays out of the Stats File
             sources["live"] = {"status": "error", "note": "%s: %s (connectors file)" % (type(e).__name__, e.strerror)}
+            log("live connectors: %s" % e)  # the console may name the path; the Stats File does not
         except ValueError as e:
             sources["live"] = {"status": "error", "note": "%s: %s" % (type(e).__name__, str(e)[:160])}
             log("live connectors: %s" % sources["live"]["note"])
