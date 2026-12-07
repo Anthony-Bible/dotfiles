@@ -438,8 +438,9 @@ class ShellHistory(unittest.TestCase):
             rng = random.Random(seed)
             entries = [(_ts(rng, rng.choice([2025, 2026, 2027])), rng.choice(["git push secret123", "ls x"]))
                        for _ in range(rng.randrange(1, 30))]
+            entries += entries[: rng.randrange(0, 3)]  # repeated (ts, cmd) pairs are separate runs
             sh = yir.shell_from_entries(entries, 0, ["zsh"], SINCE, UNTIL)
-            inside = {e for e in entries if SINCE <= e[0].astimezone().date() <= UNTIL}
+            inside = [e for e in entries if SINCE <= e[0].astimezone().date() <= UNTIL]
             if not inside:
                 self.assertEqual(sh["status"], "skipped")
                 continue
@@ -617,6 +618,99 @@ class ReviewRegressionsRound3(unittest.TestCase):
         self.assertEqual(out["s"]["totals"], {"messagessent": 5})
         self.assertEqual(list(out["s"]["top"]), ["channels"])
         self.assertEqual(out["s"]["monthly"], {"2026-02": {"messagessent": 2}})
+
+
+
+class ReviewRegressionsRound4(unittest.TestCase):
+    def _atuin_db(self, d, rows):
+        import sqlite3
+        db = os.path.join(d, "history.db")
+        con = sqlite3.connect(db)
+        con.execute("create table history (timestamp integer, command text)")
+        con.executemany("insert into history values (?, ?)", rows)
+        con.commit()
+        con.close()
+        return db
+
+    def _hist(self, d, lines):
+        hist = os.path.join(d, "zsh_history")
+        with open(hist, "w") as fh:
+            fh.write("".join(lines))
+        return hist
+
+    def test_atuin_bracketing_the_year_keeps_file_entries(self):
+        d = tempfile.mkdtemp()
+        db = self._atuin_db(d, [(int(dt.datetime(2025, 6, 1).timestamp() * 1e9), "ls"),
+                                (int(dt.datetime(2027, 1, 20).timestamp() * 1e9), "ls")])
+        hist = self._hist(d, [": %d:0;git push\n" % int(dt.datetime(2026, 6, 1, 12).timestamp())])
+        sh = yir.collect_shell(SINCE, UNTIL, files=(hist,), atuin=db)
+        self.assertEqual(sh["programs"], {"git": 1})
+        self.assertEqual(sh["from"], ["zsh_history"])  # atuin added nothing to the Review Year
+
+    def test_sub_second_atuin_copy_is_not_double_counted(self):
+        d = tempfile.mkdtemp()
+        sec = int(dt.datetime(2026, 6, 1, 12).timestamp())
+        db = self._atuin_db(d, [(sec * 10**9 + 500_000_000, "ls")])
+        hist = self._hist(d, [": %d:0;ls\n" % sec])
+        sh = yir.collect_shell(SINCE, UNTIL, files=(hist,), atuin=db)
+        self.assertEqual(sh["totals"]["commands"], 1)
+        self.assertEqual(sh["from"], ["atuin"])
+
+    def test_untimed_how_to_survives_an_out_of_window_atuin(self):
+        d = tempfile.mkdtemp()
+        db = self._atuin_db(d, [(int(dt.datetime(2025, 6, 1).timestamp() * 1e9), "ls")])
+        hist = self._hist(d, ["ls\n", "git status\n"])
+        sh = yir.collect_shell(SINCE, UNTIL, files=(hist,), atuin=db)
+        self.assertEqual(sh["status"], "skipped")
+        self.assertIn("EXTENDED_HISTORY", sh["note"])
+
+    def test_connector_keys_are_whole_safe_names(self):
+        raw = {"slack\n": {"totals": {"sent": 1}},
+               "Gmail": {"totals": {"Sent\n": 2, "ghp_" + "a" * 36: 3, "xoxb-1234567890-abcdefghij": 4,
+                                    "huge": 1e309, "nan": float("nan"), "Threads": 5},
+                         "monthly": {"2026-01\n": {"sent": 1}, "2026-02": {"sent": float("inf")}},
+                         "top": {"labels\n": [{"name": "x", "count": 1}], "xoxb-1234567890-abcdefghij":
+                                 [{"name": "y", "count": 1}]}}}
+        out = yir.clean_connectors(raw, SINCE, UNTIL)
+        self.assertEqual(list(out), ["gmail"])
+        self.assertEqual(out["gmail"]["totals"], {"threads": 5})
+        self.assertEqual(out["gmail"]["monthly"], {})
+        self.assertEqual(out["gmail"]["top"], {})
+        json.loads(json.dumps(out, allow_nan=False))
+
+    def test_error_notes_are_scrubbed_and_junk_files_are_errors(self):
+        empty, tmp = tempfile.mkdtemp(), tempfile.mkdtemp()
+        out = os.path.join(tmp, "stats.json")
+        junk = os.path.join(tmp, "connectors.json")
+        with open(junk, "w") as fh:
+            json.dump({"slack": [1, 2]}, fh)
+        for path, want in ((os.path.join(os.path.expanduser("~"), "no-such-dir", "c.json"), "~"), (junk, "shape")):
+            yir.main(["collect", "--year", "2026", "--out", out, "--claude-dir", empty, "--cowork-dir", empty,
+                      "--skip", "github", "--skip", "gitlab", "--skip", "shell", "--connectors", path])
+            with open(out) as fh:
+                st = json.load(fh)
+            self.assertEqual(st["sources"]["live"]["status"], "error")
+            self.assertIn(want, st["sources"]["live"]["note"])
+            self.assertNotIn(os.path.expanduser("~"), json.dumps(st["sources"]))
+
+    def test_purity_check_handles_zero_duration_and_flags_impure_seek(self):
+        spec = importlib.util.spec_from_file_location("rf", os.path.join(HERE, "record_finale.py"))
+        rf = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rf)
+
+        class Page:
+            def __init__(self, pure):
+                self.pure, self.ms, self.calls = pure, 0, 0
+
+            def evaluate(self, _js, ms):
+                self.ms, self.calls = ms, self.calls + 1
+
+            def screenshot(self, type):
+                return ("%d" % (self.ms if self.pure else self.ms + self.calls)).encode()
+
+        self.assertEqual(rf.check_purity(Page(True), 0), [])
+        self.assertEqual(rf.check_purity(Page(True), 28000), [])
+        self.assertTrue(rf.check_purity(Page(False), 28000))
 
 
 if __name__ == "__main__":

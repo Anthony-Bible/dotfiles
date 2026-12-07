@@ -32,6 +32,7 @@ import datetime as dt
 import glob
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -712,26 +713,47 @@ def _atuin(path):
         con.close()
 
 
+def _second_key(ts, cmd):
+    return int(ts.timestamp()), cmd.strip()
+
+
+def merge_history(atuin_entries, file_entries):
+    """atuin records (and imports) the same commands the history files hold, at sub-second precision: a file entry
+    is dropped only when atuin has the same command in the same second, as many times as atuin has it."""
+    left = Counter(_second_key(ts, c) for ts, c in atuin_entries)
+    out = []
+    for ts, c in file_entries:
+        k = _second_key(ts, c)
+        if left[k]:
+            left[k] -= 1
+        else:
+            out.append((ts, c))
+    return out
+
+
 def collect_shell(since, until, files=HISTORY_FILES, atuin=ATUIN_DB):
+    def in_window(es):
+        return any(since <= ts.astimezone().date() <= until for ts, _ in es)
+
     entries, untimed, used = [], 0, []
     if os.path.exists(os.path.expanduser(atuin)):
         try:
-            entries += _atuin(atuin)
-            used.append("atuin")
+            entries = _atuin(atuin)
         except Exception as e:  # noqa: BLE001
             log("shell: atuin unreadable: %s" % e)
-    # atuin records (and imports) shell history itself: history files only add entries outside the span atuin covers
-    span = (min(ts for ts, _ in entries), max(ts for ts, _ in entries)) if entries else None
+        if in_window(entries):
+            used.append("atuin")
+    atuin_entries = list(entries)
     for f in files:
         try:
             with open(os.path.expanduser(f), "rb") as fh:
                 t, u = parse_history_text(fh.read().decode("utf-8", errors="replace"))
         except OSError:
             continue
-        t = [e for e in t if span is None or not (span[0] <= e[0] <= span[1])]
+        t = merge_history(atuin_entries, t)
         entries += t
-        untimed += u if span is None else 0
-        if t:
+        untimed += u
+        if in_window(t):
             used.append(os.path.basename(f))
     return shell_from_entries(entries, untimed, used, since, until)
 
@@ -770,15 +792,22 @@ def shell_from_entries(entries, untimed, used, since, until):
 # --- live connectors (counts Claude gathered from the session's connectors; see SKILL.md) -------------------
 
 def _num(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
 
 
-_METRIC_RE = re.compile(r"^[a-z0-9][a-z0-9_ -]{0,39}$")
+_METRIC_RE = re.compile(r"[a-z0-9][a-z0-9_ -]{0,39}")
+
+
+def _key(k):
+    """A safe lowercased metric or list name, or None: short, plain, and nothing the secret scrubber would touch."""
+    if not isinstance(k, str):
+        return None
+    k = k.lower()
+    return k if _METRIC_RE.fullmatch(k) and not _SECRET_RE.search(k) else None
 
 
 def _counts(d):
-    return {k.lower(): n for k, n in d.items() if isinstance(k, str) and _METRIC_RE.match(k.lower()) and _num(n)} \
-        if isinstance(d, dict) else {}
+    return {_key(k): n for k, n in d.items() if _key(k) and _num(n)} if isinstance(d, dict) else {}
 
 
 def clean_connectors(raw, since, until):
@@ -788,7 +817,8 @@ def clean_connectors(raw, since, until):
         return out
     lo, hi = since.isoformat()[:7], until.isoformat()[:7]
     for key, v in raw.items():
-        if not isinstance(key, str) or not re.match(r"^[a-z0-9_-]{1,40}$", key) or not isinstance(v, dict):
+        key = key.lower() if isinstance(key, str) else key
+        if not isinstance(key, str) or not re.fullmatch(r"[a-z0-9_-]{1,40}", key) or not isinstance(v, dict):
             continue
         status = v.get("status") if v.get("status") in ("ok", "skipped", "error") else "ok"
         e = {"label": scrub(str(v.get("label") or key), 40), "status": status}
@@ -799,14 +829,14 @@ def clean_connectors(raw, since, until):
         monthly = {}
         months_in = v.get("monthly") if isinstance(v.get("monthly"), dict) else {}
         for m, row in months_in.items():
-            if isinstance(m, str) and re.match(r"^\d{4}-\d{2}$", m) and lo <= m <= hi and _counts(row):
+            if isinstance(m, str) and re.fullmatch(r"\d{4}-\d{2}", m) and lo <= m <= hi and _counts(row):
                 monthly[m] = _counts(row)
         e["monthly"] = dict(sorted(monthly.items()))
         top = {}
         top_in = v.get("top") if isinstance(v.get("top"), dict) else {}
         for list_name, items in top_in.items():
-            if isinstance(list_name, str) and _METRIC_RE.match(list_name.lower()) and isinstance(items, list):
-                top[list_name.lower()] = [{"name": scrub(str(i["name"]), 60), "count": i["count"]} for i in items[:15]
+            if _key(list_name) and isinstance(items, list):
+                top[_key(list_name)] = [{"name": scrub(str(i["name"]), 60), "count": i["count"]} for i in items[:15]
                                             if isinstance(i, dict) and "name" in i and _num(i.get("count"))]
         e["top"] = top
         if status == "ok" and not e["totals"]:
@@ -1006,6 +1036,8 @@ def collect(args):
             if not isinstance(raw, dict):
                 raise ValueError("connectors file must be a JSON object keyed by connector")
             live = clean_connectors(raw, since, until)
+            if raw and not live:
+                raise ValueError("no entry matched the connectors.json shape (lowercase keys, objects of counts)")
         except (OSError, ValueError) as e:
             sources["live"] = {"status": "error", "note": "%s: %s" % (type(e).__name__, str(e)[:160])}
             log("live connectors: %s" % sources["live"]["note"])
@@ -1021,6 +1053,10 @@ def collect(args):
     for name, f in forges.items():
         sources[name] = {k: f[k] for k in ("status", "coverage", "note") if k in f}
         log("%s: %s" % (name, f["status"]))
+
+    for d in list(sources.values()) + list(forges.values()):  # notes reach the shared Coverage footer: scrub them
+        if isinstance(d.get("note"), str):
+            d["note"] = scrub(d["note"], 300)
 
     combined = defaultdict(lambda: {"claude_prompts": 0, "forge_contributions": 0})
     for d, v in claude["daily"].items():
