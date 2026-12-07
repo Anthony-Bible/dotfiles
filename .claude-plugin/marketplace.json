@@ -5,15 +5,15 @@
     "email": ""
   },
   "metadata": {
-    "description": "Development tools plugin: auto-formatting hooks (Go, Shell, Proto, OpenAPI), TDD agents, and skills; plus Buddy, a dungeon pet mod",
+    "description": "Development tools plugin: auto-formatting hooks (Go, Shell, Proto, OpenAPI), TDD agents, and skills; plus Buddy, a dungeon pet mod; plus Year in Review, a Wrapped-style look back at your year",
     "pluginRoot": "."
   },
   "plugins": [
     {
       "name": "dotfiles-dev-tools",
       "source": "./claude-plugin",
-      "description": "Development formatting hooks (Go, Shell, Proto, OpenAPI), TDD agents, grill-with-docs, pi-implementer (a local model implements Tickets through pi + pi-vcc under Claude Code's supervision), and second-opinion (Muse Code, Gemini through agy, GLM through octofriend or Claude Opus through claude, picked at random outside the Author's own family, reviews Diffs and Plans read-only; the Author verifies and rebuts), consensus-review (security, cleanup and bug reviewers, then a blind Verifier per Finding; only medium+ Findings the Verifier confirms reach you), year-in-review (Claude Code, Cowork, claude.ai export, GitHub and GitLab stats into a Wrapped page and a recorded motion Finale), plus mods: Crawler Points HUD, Dispatch Board, Podman Guard, Branch Guard, TDD Band, Floor Boss, Sponsor Mail (PR watch), Beast Watch (GPU box health + Beast Guard) and the System's voice (its Cues are heard by dungeon-buddy)",
-      "version": "0.13.9",
+      "description": "Development formatting hooks (Go, Shell, Proto, OpenAPI), TDD agents, grill-with-docs, pi-implementer (a local model implements Tickets through pi + pi-vcc under Claude Code's supervision), and second-opinion (Muse Code, Gemini through agy, GLM through octofriend or Claude Opus through claude, picked at random outside the Author's own family, reviews Diffs and Plans read-only; the Author verifies and rebuts), consensus-review (security, cleanup and bug reviewers, then a blind Verifier per Finding; only medium+ Findings the Verifier confirms reach you), plus mods: Crawler Points HUD, Dispatch Board, Podman Guard, Branch Guard, TDD Band, Floor Boss, Sponsor Mail (PR watch), Beast Watch (GPU box health + Beast Guard) and the System's voice (its Cues are heard by dungeon-buddy)",
+      "version": "0.13.8",
       "author": {
         "name": "Anthony Bible"
       },
@@ -40,10 +40,7 @@
         "octofriend",
         "synthetic",
         "gemini",
-        "claude",
-        "year-in-review",
-        "wrapped",
-        "analytics"
+        "claude"
       ],
       "category": "development"
     },
@@ -64,6 +61,27 @@
         "fun"
       ],
       "category": "fun"
+    },
+    {
+      "name": "year-in-review",
+      "source": "./year-in-review",
+      "description": "A Wrapped-style year in review: Claude Code, Cowork, claude.ai export, shell history, GitHub, GitLab and your connectors' counts into a dashboard artifact and a motion Finale recorded to MP4",
+      "version": "0.1.0",
+      "author": {
+        "name": "Anthony Bible"
+      },
+      "repository": "https://github.com/Anthony-Bible/dotfiles",
+      "license": "MIT",
+      "keywords": [
+        "year-in-review",
+        "wrapped",
+        "analytics",
+        "github",
+        "gitlab",
+        "dataviz",
+        "animation"
+      ],
+      "category": "productivity"
     }
   ]
 }

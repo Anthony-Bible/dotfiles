@@ -1,0 +1,8 @@
+{
+  "name": "year-in-review",
+  "version": "0.1.0",
+  "description": "A Wrapped-style year in review: Claude Code, Cowork, claude.ai export, shell history, GitHub, GitLab and your connectors' counts into a dashboard artifact and a motion Finale recorded to MP4",
+  "author": {
+    "name": "Anthony Bible"
+  }
+}
