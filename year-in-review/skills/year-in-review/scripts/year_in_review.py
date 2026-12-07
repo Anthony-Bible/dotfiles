@@ -1165,7 +1165,7 @@ def retention_info(claude_dir, today=None, target_days=SUGGESTED_DAYS, user_sett
                    managed=MANAGED_SETTINGS):
     today = today or dt.date.today()
     root = os.path.expanduser(claude_dir)
-    day_bytes = Counter()
+    day_bytes, oldest_transcript = Counter(), None
     for dirpath, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if d != "memory"]  # auto-memory files are never pruned: not part of the rate
         for f in files:
@@ -1173,13 +1173,19 @@ def retention_info(claude_dir, today=None, target_days=SUGGESTED_DAYS, user_sett
                 st = os.stat(os.path.join(dirpath, f))
             except OSError:
                 continue
-            day_bytes[dt.date.fromtimestamp(st.st_mtime)] += st.st_size
+            day = dt.date.fromtimestamp(st.st_mtime)
+            day_bytes[day] += st.st_size
+            if f.endswith(".jsonl"):
+                oldest_transcript = min(day, oldest_transcript or day)
     managed_days = next((d for d in (_read_cleanup_days(p) for p in managed) if d is not None), None)
     user_days = _read_cleanup_days(user_settings)
     effective = managed_days if managed_days is not None else user_days
     window = effective if effective is not None else DEFAULT_CLEANUP_DAYS
-    proj = project_storage(day_bytes, today, target_days, max_window=window)
-    year = project_storage(day_bytes, today, 365, max_window=window)
+    # the rate is measured over the span transcripts actually cover: small files that outlive pruning (aliases,
+    # notes) would otherwise stretch it to the retention period, which may just have been raised
+    span = min(window, (today - oldest_transcript).days + 1) if oldest_transcript else window
+    proj = project_storage(day_bytes, today, target_days, max_window=span)
+    year = project_storage(day_bytes, today, 365, max_window=span)
     try:
         free = shutil.disk_usage(root if os.path.isdir(root) else os.path.expanduser("~")).free
     except OSError:

@@ -732,5 +732,30 @@ class ReviewRegressionsRound4(unittest.TestCase):
         self.assertTrue(rf.check_purity(Page(False), 28000))
 
 
+
+class RetentionSpan(unittest.TestCase):
+    def test_stragglers_do_not_stretch_the_rate_after_retention_is_raised(self):
+        root, cfg = tempfile.mkdtemp(), tempfile.mkdtemp()
+        settings = os.path.join(cfg, "settings.json")
+        with open(settings, "w") as fh:
+            json.dump({"cleanupPeriodDays": 400}, fh)
+        today = dt.date(2026, 12, 7)
+
+        def put(name, size, day):
+            path = os.path.join(root, "p", name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as fh:
+                fh.write(b"x" * size)
+            t = dt.datetime.combine(day, dt.time(12)).timestamp()
+            os.utime(path, (t, t))
+
+        put(".session-aliases", 10, dt.date(2026, 5, 6))  # survives pruning, months older than any transcript
+        for i in range(30):
+            put("s%d.jsonl" % i, 1000, today - dt.timedelta(days=i))
+        info = yir.retention_info(root, today=today, target_days=400, user_settings=settings, managed=())
+        self.assertEqual(info["on_disk"]["days_on_disk"], 30)
+        self.assertEqual(info["avg_bytes_per_day"], 1000)
+
+
 if __name__ == "__main__":
     unittest.main()
