@@ -755,6 +755,23 @@ class RetentionSpan(unittest.TestCase):
         info = yir.retention_info(root, today=today, target_days=400, user_settings=settings, managed=())
         self.assertEqual(info["on_disk"]["days_on_disk"], 30)
         self.assertEqual(info["avg_bytes_per_day"], 1000)
+        self.assertEqual(info["projected_suggested_bytes"]["avg"], 400 * 1000)
+
+    def test_no_transcripts_and_future_mtimes_do_not_break_the_report(self):
+        root, cfg = tempfile.mkdtemp(), tempfile.mkdtemp()
+        settings = os.path.join(cfg, "settings.json")
+        today = dt.date(2026, 12, 7)
+        info = yir.retention_info(root, today=today, user_settings=settings, managed=())  # fresh install
+        self.assertEqual(info["on_disk"]["bytes_on_disk"], 0)
+        path = os.path.join(root, "p", "s.jsonl")
+        os.makedirs(os.path.dirname(path))
+        with open(path, "wb") as fh:
+            fh.write(b"x" * 500)
+        t = dt.datetime(2027, 1, 1, 12).timestamp()  # restored with a future mtime
+        os.utime(path, (t, t))
+        info = yir.retention_info(root, today=today, user_settings=settings, managed=())
+        self.assertGreaterEqual(info["avg_bytes_per_day"], 0)
+        self.assertIn("summary", info)
 
 
 if __name__ == "__main__":

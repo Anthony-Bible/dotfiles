@@ -1183,7 +1183,7 @@ def retention_info(claude_dir, today=None, target_days=SUGGESTED_DAYS, user_sett
     window = effective if effective is not None else DEFAULT_CLEANUP_DAYS
     # the rate is measured over the span transcripts actually cover: small files that outlive pruning (aliases,
     # notes) would otherwise stretch it to the retention period, which may just have been raised
-    span = min(window, (today - oldest_transcript).days + 1) if oldest_transcript else window
+    span = min(window, max(1, (today - oldest_transcript).days + 1)) if oldest_transcript else window
     proj = project_storage(day_bytes, today, target_days, max_window=span)
     year = project_storage(day_bytes, today, 365, max_window=span)
     try:
