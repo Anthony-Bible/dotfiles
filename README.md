@@ -82,6 +82,14 @@ Or from within Claude Code interactive mode:
 claude plugin install dungeon-buddy@anthony-bible-dotfiles
 ```
 
+### Year in Review, on its own
+
+`year-in-review` looks back over a year of Claude Code, Cowork, claude.ai, shell, GitHub, GitLab and connector activity, builds a Wrapped-style dashboard artifact, and closes with a motion Finale recorded to MP4. Ask Claude for your year in review once it is installed:
+
+```sh
+claude plugin install year-in-review@anthony-bible-dotfiles
+```
+
 ### How the Marketplace Works
 
 The marketplace is defined by `.claude-plugin/marketplace.json` at the root of this repo. It lists available plugins and points to their source directories.
@@ -105,6 +113,8 @@ When Claude Code installs a plugin, it copies the plugin directory to `~/.claude
   marketplace.json          # Marketplace index listing all plugins
 
 dungeon-buddy/              # dungeon-buddy plugin source (the Buddy mod)
+
+year-in-review/             # year-in-review plugin source (one skill: collector, Finale recorder, tests)
 
 claude-plugin/              # dotfiles-dev-tools plugin source
   .claude-plugin/
