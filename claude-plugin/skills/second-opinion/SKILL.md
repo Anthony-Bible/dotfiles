@@ -53,7 +53,10 @@ to the earlier run's Reviewer first, ahead of `SECOND_OPINION_REVIEWER` (Fallbac
 forces one), and chains in the Ledger onto the earlier Review. It cannot take `--base`. Exit 2 means that run is
 not a Diff Review or its snapshot is gone. **`--auto` makes it a Follow-up by itself** when the Ledger has a
 reviewed run chained from this Diff's base (same uncommitted work reviewed again, or a PR-time `--base` after
-per-commit Reviews); the output's `followup_of` says so. `--fresh` turns that off for a deliberate full Review.
+per-commit Reviews), or, when the base is a commit of this branch and not of the default branch, one whose chain
+ends at the base (fixes committed after a Review, then `--base HEAD~1`, or reviewed work committed and its fix
+not yet); the output's `followup_of` says so. That makes each per-commit Review on a feature branch a Follow-up
+of the one before (its Diff stays the commit's own). A branch cut from the default branch starts fresh. `--fresh` turns that off for a deliberate full Review.
 
 **Pick:** a random order of the Reviewers outside the Author's own family per Review by default. The script
 auto-detects the Author from the calling harness's environment (`CLAUDECODE` → `claude`, `ANTIGRAVITY_AGENT` /
