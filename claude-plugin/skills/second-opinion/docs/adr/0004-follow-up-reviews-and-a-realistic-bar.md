@@ -31,3 +31,26 @@ Decisions:
 Termination comes from scope, not tone: each Follow-up sees only the newest delta, which shrinks as fixes get
 smaller, and one under 20 code lines is skipped by `--auto` and still chains. Rejected: exempting fixes from review
 (the fix is never checked) and a hard cap on Follow-ups (the shrinking delta already bounds it).
+
+## Amended 2026-12-08: follow up a Review that ends at the base
+
+`--auto` only followed runs chained *from* the Diff's base, so the commonest fix loop missed it: commit the fixes,
+then `review diff --auto --base HEAD~1` (or commit the reviewed work and review the uncommitted fix with base
+HEAD). There the earlier Review's snapshot *is* the base. The Diff was already only the fix, but the Reviewer got
+no earlier Findings, no Follow-up rules and a random Pick, so each fix round read like a fresh Review.
+
+- `--auto` now also follows the nearest reviewed run whose chain ends at the base, walking back past skipped and
+  unavailable entries as the gate's `followup` does, so both name the same run. A run chained from the base still
+  wins: it is newer. Such a Follow-up takes only the earlier run's Findings and Reviewer; its Diff keeps its own
+  base, so the small skipped fixes walked past are not reviewed again.
+- It cannot tell a fix from new work on the same branch, so every per-commit `--auto` Review on a feature branch
+  after the first is now a Follow-up of the one before: told its Findings, sent to its Reviewer first. The
+  Follow-up prompt already asks for every changed line to be reviewed, so new work still gets a full read; the
+  cost is less Reviewer variety from commit to commit (`--fresh` restores the random Pick).
+- **Branch guard.** It does so only when the base commit is not on the default branch (the gate's lookup; no
+  default branch found means no walk back), and the walk stops at the tree where the branch left the default
+  branch, so a skipped first commit cannot step it onto an older Review. The Ledger links trees by content, so a fresh branch cut from `main`
+  after a merge starts on the very tree the merged PR's last Review ended at; without the guard, new work would
+  become a Follow-up of that PR's Findings. Rejected: requiring blocking Findings on the run (a merged PR whose
+  last Findings were waived still traps the next branch), a time window (arbitrary) and the same session (fixes
+  often land in a new one). Cost: work committed straight to the default branch never follows back.

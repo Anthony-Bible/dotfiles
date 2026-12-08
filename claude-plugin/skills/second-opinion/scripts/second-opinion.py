@@ -19,7 +19,8 @@ Usage (from inside the repo):
                                                              (the fixes), told the earlier Findings and to report only
                                                              what the change breaks or fails to fix; earlier Reviewer first.
                                                              --auto does this by itself when the Ledger has a reviewed run
-                                                             chained from this Diff's base (--fresh: whole Diff instead)
+                                                             chained from this Diff's base, or ending at a base that is on
+                                                             this branch but not the default one (--fresh: whole Diff)
   second-opinion.py review plan PLAN.md                      Findings on a Plan, checked against the repo's code
   second-opinion.py gate [--base REF] [--head REF]        the PR Gate's check: is the branch's Diff (merge-base of REF,
                                                              default the repo's default branch, to HEAD or --head REF) Covered by a
@@ -86,6 +87,7 @@ EXIT_OK, EXIT_USAGE, EXIT_UNAVAILABLE, EXIT_SKIPPED = 0, 2, 3, 4
 MIN_CODE_LINES = 20
 LARGE_DIFF_LINES = 400  # a Review of more code lines than this earns a warning: review per commit instead
 MAX_INNER = 15  # of those, trees a later entry builds on that are measured too
+MAX_WALK_BACK = 50  # Ledger links --auto walks back from the base to find the reviewed run a Follow-up builds on
 MAX_ENDS = 100  # reachable trees the gate measures against HEAD (those with HEAD's code come first)
 PROMPT_CAP = 150_000
 NON_CODE_EXT = {".md", ".mdx", ".txt", ".rst", ".adoc", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg",
@@ -368,7 +370,7 @@ def diff_stats(base, snap):
 
 def diff_base(a):
     prior = getattr(a, "prior", None)
-    if prior:  # a Follow-up: the Diff since the earlier Review's snapshot
+    if prior and not getattr(a, "own_base", False):  # a Follow-up: the Diff since the earlier Review's snapshot
         return prior["snapshot"]
     return git("rev-parse", "HEAD") if a.base == "HEAD" else git("merge-base", a.base, "HEAD")
 
@@ -407,21 +409,63 @@ def live_run(e):
     return run if ok and ref_exists(meta["snapshot"]) else None
 
 
+def branch_forks(commit):
+    """The trees where this branch left the default branch (the PR Gate's lookup, and its local branch too, which
+    can be ahead of the remote one): the empty tree where they share no history. None when the commit is already on
+    either, or there is no default branch."""
+    default = resolve_base(None)
+    if default is None:
+        return None
+    local = default[len("origin/"):] if default.startswith("origin/") else None
+    refs = [default] + ([local] if local and ref_exists(local) else [])
+    if any(subprocess.run(["git", "merge-base", "--is-ancestor", commit, r], capture_output=True).returncode == 0
+           for r in refs):
+        return None
+    forks = []
+    for r in refs:
+        try:
+            forks.append(git("rev-parse", git("merge-base", r, "HEAD") + "^{tree}"))
+        except subprocess.CalledProcessError:
+            forks.append(empty_tree())
+    return forks
+
+
 def auto_followup(a):
-    """Under --auto: the newest reviewed run whose Ledger chain starts at this Diff's base, so that reviewing
-    the same work again becomes a Follow-up of what changed since. None when there is none (or --fresh)."""
+    """Under --auto: the run a Follow-up builds on, or None (also under --fresh). First the newest reviewed run
+    whose Ledger chain starts at this Diff's base (the same work reviewed again). Else, when the base is a commit
+    of this branch and not of the default branch, the nearest reviewed run whose chain ends at the base, past
+    skipped and unavailable entries like the gate (fixes committed after a Review). A base on the default branch
+    is never followed back, and the walk stops where the branch left it: a fresh branch can start on a tree that
+    a merged PR's last Review ended at."""
     if not a.auto or a.fresh or a.target != "diff":
         return None
     trees, found = Trees(), None
     try:  # trees link by the gate's key, so an untracked scratch file in one snapshot does not break the chain
-        start = git("rev-parse", diff_base(a) + "^{tree}")
+        base = diff_base(a)
+        start = git("rev-parse", base + "^{tree}")
         trees.restrict([start, git("rev-parse", "HEAD^{tree}")])
+        ledger = read_ledger()
         reach = {trees.key(start)}
-        for e in read_ledger():  # in order, so a chain grows as its entries were written
+        for e in ledger:  # in order, so a chain grows as its entries were written
             k = trees.key(e["tree"])
             if k is not None and trees.key(e["base_tree"]) in reach:
                 reach.add(k)
                 found = live_run(e) or found
+        forks = None if found else branch_forks(base)
+        if forks is None:
+            return found
+        stop = {trees.key(f) for f in forks}  # a Review ending there is from before this branch: never follow it
+        k, seen = trees.key(start), set()
+        while k is not None and k not in stop and k not in seen and len(seen) < MAX_WALK_BACK:
+            seen.add(k)
+            at = [e for e in ledger if trees.key(e["tree"]) == k]
+            if not at:
+                break
+            runs = [r for r in map(live_run, at) if r]
+            if runs:
+                a.own_base = True  # the Diff keeps its base: the links walked past are already Covered
+                return runs[-1]  # the newest reviewed run at this tree
+            k = trees.key(at[-1]["base_tree"])  # a skipped or unavailable link: one step further back
     finally:
         trees.close()
     return found

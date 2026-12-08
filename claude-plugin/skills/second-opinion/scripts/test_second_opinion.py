@@ -935,6 +935,117 @@ class Ledger(Repo):
         self.assertTrue(verdict["required"], verdict)
         self.assertEqual(verdict["followup"], first["run"])
 
+    def test_a_committed_fix_reviewed_against_its_parent_is_a_follow_up(self):
+        first = self.first_review_then_fix(25)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "fix")
+        code, result = self.review("--auto", "--base", "HEAD~1")
+        self.assertEqual(code, 0, result)
+        self.assertEqual((result.get("followup_of"), result["files"]), (first["run"], ["fix.go"]), result)
+        self.assertIn("the parser drops the last line", self.prompt_of(result))
+
+    def test_an_uncommitted_fix_on_top_of_committed_reviewed_work_is_a_follow_up(self):
+        first = self.first_review_then_fix(25)  # the reviewed work is committed, the fix is not
+        code, result = self.review("--auto")
+        self.assertEqual(code, 0, result)
+        self.assertEqual((result.get("followup_of"), result["code_lines"]), (first["run"], 25), result)
+
+    def test_a_committed_fix_follows_the_reviewed_run_behind_a_skipped_small_fix_like_the_gate(self):
+        first = self.first_review_then_fix(5)
+        self.assertEqual(self.review("--auto")[0], 4)  # the small fix: skipped, still a Ledger link
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "small fix")
+        with open(os.path.join(self.repo, "fix2.go"), "w") as f:
+            f.write("".join(f"g{n}\n" for n in range(25)))
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "big fix")
+        self.assertEqual(self.gate()["followup"], first["run"])
+        code, result = self.review("--auto", "--base", "HEAD~1")
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result.get("followup_of"), first["run"], result)
+        self.assertEqual((result["files"], result["code_lines"]), (["fix2.go"], 25), result)  # not the small fix
+        self.assertFalse(self.gate()["required"])
+
+    def test_two_small_commits_after_a_review_stay_skipped(self):
+        self.first_review_then_fix(0)
+        os.remove(os.path.join(self.repo, "fix.go"))
+        for name in ("a.go", "b.go"):
+            with open(os.path.join(self.repo, name), "w") as f:
+                f.write("".join(f"{name}{n}\n" for n in range(15)))
+            code, result = self.review("--auto")
+            self.assertEqual((code, result["code_lines"]), (4, 15), result)  # each commit's own 15, never 30
+            self.git("add", "-A")
+            self.git("commit", "-q", "-m", name)
+        self.assertFalse(self.gate()["required"])
+
+    def test_a_committed_fix_follows_back_past_an_unavailable_link(self):
+        first = self.first_review_then_fix(0)
+        os.remove(os.path.join(self.repo, "fix.go"))
+        self.git("commit", "-q", "--allow-empty", "-m", "between")
+        self.ledger(self.tree("HEAD~1"), self.tree(), "unavailable")  # same tree: a link with no Review
+        with open(os.path.join(self.repo, "fix2.go"), "w") as f:
+            f.write("".join(f"g{n}\n" for n in range(25)))
+        code, result = self.review("--auto")
+        self.assertEqual((code, result.get("followup_of"), result["code_lines"]), (0, first["run"], 25), result)
+
+    def test_a_branch_merged_into_local_main_but_not_pushed_is_not_followed_back(self):
+        self.first_review_then_fix(0)
+        os.remove(os.path.join(self.repo, "fix.go"))
+        self.git("update-ref", "refs/remotes/origin/main", "main")  # origin/main stops at the old main
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--ff-only", "feat")  # local main is ahead of origin/main
+        self.git("checkout", "-q", "-b", "feat2")
+        with open(os.path.join(self.repo, "other.go"), "w") as f:
+            f.write("".join(f"o{n}\n" for n in range(25)))
+        code, result = self.review("--auto")
+        self.assertEqual(code, 0, result)
+        self.assertNotIn("followup_of", result)
+
+    def test_new_work_on_a_branch_cut_from_the_default_branch_is_not_a_follow_up_of_its_last_review(self):
+        self.first_review_then_fix(0)  # reviewed with a Finding, committed, then merged as is
+        os.remove(os.path.join(self.repo, "fix.go"))
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--ff-only", "feat")
+        self.git("checkout", "-q", "-b", "feat2")  # main's tree is the reviewed snapshot's tree
+        with open(os.path.join(self.repo, "other.go"), "w") as f:
+            f.write("".join(f"o{n}\n" for n in range(25)))
+        code, result = self.review("--auto")
+        self.assertEqual(code, 0, result)
+        self.assertNotIn("followup_of", result)
+        self.assertNotIn("follow-up Review", self.prompt_of(result))
+
+    def test_the_walk_back_stops_where_the_branch_left_the_default_branch(self):
+        self.first_review_then_fix(0)  # reviewed with a Finding, committed, then merged as is
+        os.remove(os.path.join(self.repo, "fix.go"))
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--ff-only", "feat")
+        self.git("checkout", "-q", "-b", "feat2")
+        with open(os.path.join(self.repo, "small.go"), "w") as f:
+            f.write("".join(f"s{n}\n" for n in range(5)))
+        self.assertEqual(self.review("--auto")[0], 4)  # skipped: a link back to main's (the old Review's) tree
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "small")
+        with open(os.path.join(self.repo, "other.go"), "w") as f:
+            f.write("".join(f"o{n}\n" for n in range(25)))
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "other")
+        code, result = self.review("--auto", "--base", "HEAD~1")
+        self.assertEqual(code, 0, result)
+        self.assertNotIn("followup_of", result)
+
+    def test_a_newer_review_chained_from_the_base_wins_over_one_ending_at_it(self):
+        first = self.first_review_then_fix(25)
+        code, second = self.review("--auto")  # ends at the base: a Follow-up of the committed Review
+        self.assertEqual((code, second.get("followup_of")), (0, first["run"]), second)
+        with open(os.path.join(self.repo, "fix.go"), "a") as f:
+            f.write("".join(f"more{n}\n" for n in range(25)))
+        code, third = self.review("--auto")
+        self.assertEqual((code, third.get("followup_of"), third["code_lines"]), (0, second["run"], 25), third)
+
+    def prompt_of(self, result):
+        with open(os.path.join(result["run"], "turn1.prompt.md")) as f:
+            return f.read()
+
     def test_a_gate_with_nothing_reviewed_names_no_follow_up(self):
         self.write_code(30)
         self.git("add", "-A")
