@@ -8,39 +8,45 @@ HIST_STAMPS="mm/dd/yyyy"
 setopt EXTENDED_HISTORY HIST_FCNTL_LOCK
 HISTSIZE=1000000
 SAVEHIST=1000000
+# Source a command's generated zsh code from a cache file, regenerating it only
+# when the tool's binary is newer than the cache. Saves ~0.2-0.3s per tool per shell.
+_cached_source() {
+  local name=$1 bin; shift
+  bin=$(command -v $1) || return 0
+  local cache="${XDG_CACHE_HOME:-$HOME/.cache}/zsh/$name.zsh"
+  if [[ ! -e $cache || $bin -nt $cache ]]; then
+    mkdir -p ${cache:h}
+    "$@" >| $cache 2>/dev/null || : >| $cache
+  fi
+  source $cache
+}
 alias k=kubectl
 export EDITOR="nvim"
 export VISUAL="nvim"
-source <(k completion zsh)
 alias vi="nvim"
 
 export DENO_INSTALL="/home/anthony/.deno"
-source <(kubectl completion zsh)
+_cached_source kubectl-completion kubectl completion zsh  # also covers the k alias
 # Add GitHub Copilot CLI alias sourcing
-if command -v gh &>/dev/null; then
-  source <(gh copilot alias -- zsh)
-fi
+_cached_source gh-copilot gh copilot alias -- zsh
 export GOPATH=$HOME/go
 export PATH=$PATH:$GOPATH/bin
 export PATH="$DENO_INSTALL/bin:$HOME/bin:$HOME/.local/bin:/usr/local/go/bin:/home2/anthony/Cluster/istio/istio-1.19.7/bin:$PATH"
 print_gopher(){
-cyan=`tput setaf 14`
-beige=`tput setaf 215`
-white=`tput setaf 15`
-black=`tput setaf 0`
-reset=`tput sgr0`
-echo $"${cyan}      ´.-::::::-.´"
-echo $"${cyan}  .:-::::::::::::::-:."
-echo $"${cyan}  ´_::${white}:    ::    :${cyan}::_´"
-echo $"${cyan}   .:${white}( ^   :: ^   )${cyan}:."
-echo $"${cyan}   ´::${white}:   ${beige}(${black}..${beige})${white}   :${cyan}::."
-echo $"${cyan}   ´:::::::${white}UU${cyan}:::::::´"
-echo $"${cyan}   .::::::::::::::::."
-echo $"${beige}   O${cyan}::::::::::::::::${beige}O"
-echo $"${cyan}   -::::::::::::::::-"
-echo $"${cyan}   ´::::::::::::::::´"
-echo $"${cyan}    .::::::::::::::."
-echo $"${beige}      oO${cyan}:::::::${beige}Oo"
+# Literal escapes (what tput emitted) instead of 5 tput subprocesses (~0.13s)
+local cyan=$'\e[96m' beige=$'\e[38;5;215m' white=$'\e[97m' black=$'\e[30m' reset=$'\e(B\e[m'
+echo "${cyan}      ´.-::::::-.´"
+echo "${cyan}  .:-::::::::::::::-:."
+echo "${cyan}  ´_::${white}:    ::    :${cyan}::_´"
+echo "${cyan}   .:${white}( ^   :: ^   )${cyan}:."
+echo "${cyan}   ´::${white}:   ${beige}(${black}..${beige})${white}   :${cyan}::."
+echo "${cyan}   ´:::::::${white}UU${cyan}:::::::´"
+echo "${cyan}   .::::::::::::::::."
+echo "${beige}   O${cyan}::::::::::::::::${beige}O"
+echo "${cyan}   -::::::::::::::::-"
+echo "${cyan}   ´::::::::::::::::´"
+echo "${cyan}    .::::::::::::::."
+echo "${beige}      oO${cyan}:::::::${beige}Oo"
 echo "${reset}"
 }
 print_gopher
@@ -55,7 +61,8 @@ fi
 #check if machine is macos
 # eval $(thefuck --alias)
 # alias crap="fuck"
-eval $(minikube -p minikube docker-env)
+# Point docker at minikube on demand (was run on every startup, ~0.3s, and failed when minikube was stopped)
+minikube-env() { eval $(minikube -p minikube docker-env); }
 
 # echo warning if DOTFILESDIR var doesn't exist
 
