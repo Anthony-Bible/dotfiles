@@ -8,15 +8,20 @@ HIST_STAMPS="mm/dd/yyyy"
 setopt EXTENDED_HISTORY HIST_FCNTL_LOCK
 HISTSIZE=1000000
 SAVEHIST=1000000
-# Source a command's generated zsh code from a cache file, regenerating it only
-# when the tool's binary is newer than the cache. Saves ~0.2-0.3s per tool per shell.
+# Source a command's generated zsh code from a cache file (saves ~0.2-0.3s per tool per shell).
+# Regenerates when the binary's resolved path changes (Homebrew upgrades move it to a new
+# versioned Cellar dir, and keep the bottle's old build mtime, so an mtime check alone misses
+# them), when the binary is newer than the cache, or after a day if the last run produced nothing.
 _cached_source() {
   local name=$1 bin; shift
   bin=$(command -v $1) || return 0
+  bin=${bin:A}
   local cache="${XDG_CACHE_HOME:-$HOME/.cache}/zsh/$name.zsh"
-  if [[ ! -e $cache || $bin -nt $cache ]]; then
+  local -a stale_empty=( $cache(N.L0mh+24) )
+  if [[ ! -e $cache || $(<$cache.key 2>/dev/null) != $bin || $bin -nt $cache ]] || (( $#stale_empty )); then
     mkdir -p ${cache:h}
     "$@" >| $cache 2>/dev/null || : >| $cache
+    print -r -- $bin >| $cache.key
   fi
   source $cache
 }
