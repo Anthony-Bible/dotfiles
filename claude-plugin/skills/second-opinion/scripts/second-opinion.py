@@ -58,6 +58,7 @@ as its cwd; the sandbox also keeps git away from the repository metadata, so agy
 cannot run git. Turn 2 recreates the worktree at the same path so `--conversation` resumes in the same workspace.
 agy waits forever for an OAuth login when it is signed out, so output that opens with "Authentication required"
 ends the turn at once.
+muse runs muse-ember-1.1 at --effort; agy always runs gemini-4-neon-medium, whatever --effort says.
 octo (`octofriend prompt`) is one model call with no tools: it reads and writes nothing, so it gets no worktree.
 Its prompt carries the Diff and the full new version of each changed code file (or, when that does not fit in
 one argv string, the Diff with 25 lines of context); a Plan Review sends the Plan alone. --effort becomes its
@@ -103,9 +104,10 @@ REVIEWERS = ("muse", "agy", "octo", "claude")
 BINARIES = {"muse": "muse", "agy": "agy", "octo": "octofriend", "claude": "claude"}
 VERSION_ARGS = {"muse": ["--version"], "agy": ["--version"], "octo": ["version"], "claude": ["--version"]}
 FIXED_WORKTREE = {"agy", "claude"}  # session history is keyed by cwd, so turn 2 recreates the same path
-AGY_MODEL = "gemini-4-neon"  # a Gemini model only: agy also serves Claude models, which would confuse family picks
-AGY_TIER = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh",
-            "ultra": "xhigh"}  # --effort becomes the model's tier suffix
+MUSE_MODEL = "muse-ember-1.1"
+# A Gemini model only: agy also serves Claude models, which would confuse family picks. Pinned to the medium tier:
+# --effort does not change it.
+AGY_MODEL = "gemini-4-neon-medium"
 # --sandbox covers the shell only: agy's own file tools still write outside the workspace (into any git checkout)
 # unless a deny rule stops them. The web and MCP denials match muse's --disable-web-tools.
 AGY_DENY = ["write_file(*)", "unsandboxed(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"]
@@ -571,9 +573,9 @@ def run_muse(root, run, turn, worktree, deadline, meta):
     """One `muse exec` turn; returns (parsed final answer, error, notes for run.json if the answer is kept)."""
     base = os.path.join(run, f"turn{turn}")
     log, err = base + ".muse.jsonl", base + ".muse.stderr"
-    cmd = ["muse", "exec", *MUSE_FLAGS, "--prompt-file", base + ".prompt.md", "--output-schema",
-           base + ".schema.json", "--session-id", meta["session_id"], "--reasoning-effort", meta["effort"],
-           "-w", "existing", "--worktree-existing", worktree]
+    cmd = ["muse", "exec", *MUSE_FLAGS, "--model", MUSE_MODEL, "--prompt-file", base + ".prompt.md",
+           "--output-schema", base + ".schema.json", "--session-id", meta["session_id"],
+           "--reasoning-effort", meta["effort"], "-w", "existing", "--worktree-existing", worktree]
     # cwd is the source repo (muse refuses a worktree equal to it); the Reviewer's workspace is the worktree
     code, cut = run_process(cmd, root, log, err, deadline)
     if cut == "timeout":
@@ -635,7 +637,7 @@ def run_agy(root, run, turn, worktree, deadline, meta):
     prompt = agy_prompt(open(base + ".prompt.md", encoding="utf-8").read(), turn)
     seconds = max(1, int(deadline - time.time()))
     cmd = ["agy", "--print=" + prompt, *AGY_FLAGS, "--print-timeout", f"{seconds}s",
-           "--model", f"{AGY_MODEL}-{AGY_TIER.get(meta['effort'], 'high')}", "--json-schema", base + ".schema.json"]
+           "--model", AGY_MODEL, "--json-schema", base + ".schema.json"]
     if turn > 1:
         if not meta.get("conversation_id"):
             return None, "agy: run.json has no conversation to resume", {}

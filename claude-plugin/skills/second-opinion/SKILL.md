@@ -5,7 +5,7 @@ description: Second set of eyes from a different model family. Meta's Muse Code,
 
 # second-opinion: Author playbook
 
-You are the **Author**. The **Reviewer** is Muse Code (Meta), Gemini 4 Neon through `agy` (Google), GLM-5.3 on
+You are the **Author**. The **Reviewer** is Muse Code (Meta, `muse-ember-1.1`), Gemini 4 Neon (medium tier) through `agy` (Google), GLM-5.3 on
 Synthetic through `octofriend` (`octo`), or Claude Opus through `claude` (Anthropic): a model from a different
 family that doesn't share your blind spots about code you just wrote. It never changes anything. You verify each
 **Finding** it reports, argue against the ones you reject in one **Rebuttal**, and hand the user only reconciled
@@ -78,7 +78,7 @@ call allows: in Claude Code, run `review` and `rebut` through Bash with `run_in_
 file in your scratchpad, and read it when the completion notice arrives; in `agy`, run `review` and `rebut` with
 `run_command` (it backgrounds automatically past `WaitMsBeforeAsync`; pass `BypassSandbox: true` if the harness
 sandbox blocks `.git` worktree creation or Reviewer CLI access). The default effort is `high`. Use `--effort xhigh`
-only when the user asks for depth.
+only when the user asks for depth. agy ignores `--effort`: it always runs `gemini-4-neon-medium`.
 
 ### Briefing the Reviewer
 
