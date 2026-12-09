@@ -1478,14 +1478,20 @@ class Pick(unittest.TestCase):
         self.assertEqual((code, reply["status"]), (3, "unavailable"), reply)
         self.assertIn("no conversation", reply["reason"])
 
-    def test_effort_picks_the_gemini_tier_and_the_default_budget_is_twenty_minutes(self):
-        tiers = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh",
-                 "max": "xhigh", "ultra": "xhigh"}
-        for effort, tier in tiers.items():
+    def test_agy_runs_neon_medium_whatever_the_effort_and_the_default_budget_is_twenty_minutes(self):
+        for effort in ("minimal", "low", "medium", "high", "xhigh", "max", "ultra"):
             code, result = self.review("--reviewer", "agy", "--effort", effort)
             self.assertEqual(code, 0, result)
-            self.assertEqual(self.flag(self.calls("agy")[-1]["argv"], "--model"), f"gemini-4-neon-{tier}")
+            self.assertEqual(self.flag(self.calls("agy")[-1]["argv"], "--model"), "gemini-4-neon-medium")
         self.assertEqual(self.run_json(result)["timeout"], 1200)
+
+    def test_muse_runs_ember_with_the_requested_effort(self):
+        for effort in ("low", "high", "max"):
+            code, result = self.review("--reviewer", "muse", "--effort", effort)
+            self.assertEqual(code, 0, result)
+            argv = self.calls("muse")[-1]["argv"]
+            self.assertEqual(self.flag(argv, "--model"), "muse-ember-1.1")
+            self.assertEqual(self.flag(argv, "--reasoning-effort"), effort)
 
     def test_agys_failure_text_reaches_the_reason(self):
         code, result = self.review("--reviewer", "agy", FAKE_AGY_MODE="fail")
