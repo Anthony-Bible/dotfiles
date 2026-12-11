@@ -65,28 +65,33 @@ copy_agent_files "$PLUGIN_AGENTS_DIR" "$HOME/.gemini/agents" "Gemini"
 PLUGIN_SKILLS_DIR="$DOTFILESDIR/claude-plugin/skills"
 if [[ -d "$PLUGIN_SKILLS_DIR" ]]; then
     print_status "Setting up Gemini skills"
-    mkdir -p "$HOME/.gemini/skills"
-    cp -r "$PLUGIN_SKILLS_DIR"/. "$HOME/.gemini/skills/"
+    GEMINI_SKILLS_DIR="$HOME/.gemini/skills"
+    # Names of the skills this script installed, so a skill removed from the plugin is removed here too,
+    # while skills added to Gemini by hand are never touched.
+    GEMINI_SKILLS_MANIFEST="$GEMINI_SKILLS_DIR/.dotfiles-managed-skills"
+    mkdir -p "$GEMINI_SKILLS_DIR"
+    if [[ -f "$GEMINI_SKILLS_MANIFEST" ]]; then
+        while IFS= read -r skill; do
+            [[ -n "$skill" && "$skill" != */* && "$skill" != .* ]] || continue
+            if [[ ! -d "$PLUGIN_SKILLS_DIR/$skill" && -e "$GEMINI_SKILLS_DIR/$skill" ]]; then
+                rm -rf "${GEMINI_SKILLS_DIR:?}/$skill"
+                print_status "Removed Gemini skill no longer in the plugin: $skill"
+            fi
+        done < "$GEMINI_SKILLS_MANIFEST"
+    fi
+    : > "$GEMINI_SKILLS_MANIFEST.tmp"
+    for src in "$PLUGIN_SKILLS_DIR"/*/; do
+        src="${src%/}"
+        skill="$(basename "$src")"
+        # Replace the whole skill, so files deleted from it in the plugin do not linger
+        rm -rf "${GEMINI_SKILLS_DIR:?}/$skill"
+        cp -R "$src" "$GEMINI_SKILLS_DIR/$skill"
+        echo "$skill" >> "$GEMINI_SKILLS_MANIFEST.tmp"
+    done
+    mv "$GEMINI_SKILLS_MANIFEST.tmp" "$GEMINI_SKILLS_MANIFEST"
     print_success "Gemini skills setup complete"
 else
     print_warning "$PLUGIN_SKILLS_DIR not found, skipping Gemini skills setup"
-fi
-
-# Link second-opinion skill for Antigravity (agy), so edits and pulls apply without rerunning this script
-AGY_SECOND_OPINION_SRC="$PLUGIN_SKILLS_DIR/second-opinion"
-AGY_SKILLS_DIR="$HOME/.gemini/config/skills"
-AGY_SECOND_OPINION_DEST="$AGY_SKILLS_DIR/second-opinion"
-if [[ -d "$AGY_SECOND_OPINION_SRC" ]]; then
-    print_status "Linking second-opinion skill for Antigravity (agy)"
-    mkdir -p "$AGY_SKILLS_DIR"
-    if [[ -L "$AGY_SECOND_OPINION_DEST" && "$(readlink "$AGY_SECOND_OPINION_DEST")" == "$AGY_SECOND_OPINION_SRC" ]]; then
-        print_success "Antigravity second-opinion skill already linked"
-    elif [[ -e "$AGY_SECOND_OPINION_DEST" && ! -L "$AGY_SECOND_OPINION_DEST" ]]; then
-        print_warning "$AGY_SECOND_OPINION_DEST exists and is not a symlink; skipping Antigravity skill link"
-    else
-        ln -sfn "$AGY_SECOND_OPINION_SRC" "$AGY_SECOND_OPINION_DEST"
-        print_success "Antigravity second-opinion skill linked"
-    fi
 fi
 
 # Link Claude rules, so edits and pulls apply without rerunning this script
